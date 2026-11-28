@@ -39,5 +39,30 @@
         <action application="park"/>
       </condition>
     </extension>
+
+    <!-- A dialplan written for the community mod_audio_stream, plus the one variable that
+         makes this module behave like it: each block of bot audio is written to a file and
+         announced (mod_audio_stream::play), and whoever listens plays the file. -->
+    <extension name="compat_files">
+      <condition field="destination_number" expression="^compatfiles$">
+        <action application="answer"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer rig-token","X-Other":"dropped"}'/>
+        <action application="set" data="STREAM_HEART_BEAT=5"/>
+        <action application="set" data="EARSHOT_COMPAT_PLAYBACK=file"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:9100/compat-files mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- The same dialplan without the variable: the module plays the audio itself. -->
+    <extension name="compat_module">
+      <condition field="destination_number" expression="^compatmodule$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:9100/compat-module mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
   </context>
 </include>

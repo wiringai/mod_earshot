@@ -212,3 +212,33 @@ distinct per-stream certificates are not supported.
 `uuid_audio_stream` / `audio_stream` accept mod_audio_stream's positional syntax
 (`start <url> <mix> <rate>`) and run existing dialplans unchanged — registered only when those names
 are free (won't collide with a loaded `mod_audio_stream`). See [FEATURES.md](../FEATURES.md).
+
+What the dialect covers: caller audio as binary L16 at the requested rate, the metadata argument
+as the first text message, `streamAudio` (raw L16) from the agent, `send_text`, `pause`, `resume`,
+`stop`, and the `mod_audio_stream::connect`, `::json`, `::disconnect` and `::error` events.
+
+| mod_audio_stream variable | Here |
+|---|---|
+| `STREAM_EXTRA_HEADERS` | the `Authorization` header is sent; other headers are not (use `EARSHOT_META` for caller context) |
+| `STREAM_HEART_BEAT` | seconds between WebSocket pings; the connection is dropped after three intervals without an answer |
+| `STREAM_BUFFER_SIZE` and the `STREAM_TLS_*` set | not read: frames are 20 ms; TLS is set per box ([Box-level TLS](#box-level-tls-environment)) |
+
+### Who plays the agent's audio
+
+By default **the module plays `streamAudio` itself**, straight into the call. Nothing else is needed,
+and a barge-in is `{"control":{"command":"clear"}}` from the agent or `uuid_audio_stream <uuid> clear_playback`.
+
+The community mod_audio_stream does not play anything: it writes each block to
+`<temp_dir>/<uuid>_<n>.tmp.<ext>` and raises `mod_audio_stream::play` with
+`{"audioDataType":..,"sampleRate":..,"file":..}` as the event body, and an application plays the
+file over the event socket. Software written for that, such as
+[pipecat-freeswitch](https://github.com/marujofln/pipecat-freeswitch), needs the same behaviour. Set
+
+```xml
+<action application="set" data="EARSHOT_COMPAT_PLAYBACK=file"/>
+```
+
+before `uuid_audio_stream ... start` (or the global variable of that name, for the whole box) and the
+module does exactly that: file names, numbering from 0, event body, `raw` as `.r8`/`.r16`/`.r24`/`.r32`/`.r48`,
+`wav`/`mp3`/`ogg` written as sent, files removed when the stream ends. In this mode the module plays
+nothing and `clear_playback` has nothing to clear: playback and barge-in belong to whoever plays the files.

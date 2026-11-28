@@ -6,6 +6,14 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 ## [Unreleased]
 
 ### Added
+- **`uuid_audio_stream` can behave like the community mod_audio_stream for playback.** With
+  `EARSHOT_COMPAT_PLAYBACK=file` (a channel or global variable) each `streamAudio` block is
+  written to `<temp_dir>/<uuid>_<n>.tmp.<ext>` and announced with `mod_audio_stream::play`, and
+  the module plays nothing: what software written for that module expects, such as
+  pipecat-freeswitch, which plays the files over the event socket. The default is unchanged:
+  the module plays the audio itself.
+- The compat shim reads `STREAM_EXTRA_HEADERS` (the `Authorization` header) and
+  `STREAM_HEART_BEAT`, and raises `mod_audio_stream::connect`.
 - **A live test rig**: `test/live/run.sh` runs real calls through the module on a real
   FreeSWITCH in one container (no carrier, no keys): audio both ways, the events, every
   command refusal, reconnect, timeouts, the Twilio dialect, and commands racing a stop or a

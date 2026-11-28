@@ -37,6 +37,8 @@
 #define MAS_EVENT_JSON        "mod_audio_stream::json"
 #define MAS_EVENT_DISCONNECT  "mod_audio_stream::disconnect"
 #define MAS_EVENT_ERROR       "mod_audio_stream::error"
+#define MAS_EVENT_PLAY        "mod_audio_stream::play"
+#define MAS_EVENT_CONNECT     "mod_audio_stream::connect"
 
 /* turn notifications sent to the agent (vad_notify=on) */
 #define ES_TURN_START "{\"type\":\"speech_started\"}"
@@ -209,6 +211,7 @@ typedef struct es_stream {
     /* uuid_audio_stream compat (mod_audio_stream dialect): mirror lifecycle events under the
      * mod_audio_stream::* names and send the controller's metadata as the first text frame */
     switch_bool_t    compat_mas;
+    switch_bool_t    compat_files;          /* compat: write agent audio to files and announce them, play nothing */
     char             compat_metadata[2048];
 
     /* metrics counters (tx = media thread; rx/drops = ws thread; racy reads are fine for stats) */
@@ -652,6 +655,19 @@ static void es_sink_json(void *user, const char *text)
     switch_event_fire(&event);
 }
 
+/* mod_audio_stream dialect, file playback: a block of agent audio is in a file and something
+ * else is to play it. The event is the community module's, body and all. */
+static void es_sink_play_file(void *user, const char *json)
+{
+    es_stream_t *st = (es_stream_t *) user;
+    switch_event_t *event = NULL;
+    if (!st || !st->session || !json) return;
+    if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, MAS_EVENT_PLAY) != SWITCH_STATUS_SUCCESS) return;
+    switch_channel_event_set_data(switch_core_session_get_channel(st->session), event);
+    switch_event_add_body(event, "%s", json);
+    switch_event_fire(&event);
+}
+
 static void es_sink_clear(void *user)
 {
     es_stream_t *st = (es_stream_t *) user;
@@ -975,6 +991,7 @@ static void es_on_ws_event(void *user, int connected, int code, const char *reas
          * written for it (and their call records) expect call_id / caller / callee there. */
         if (st->compat_mas && st->compat_metadata[0])
             es_ws_send_text(st->ws, st->compat_metadata, strlen(st->compat_metadata));
+        if (st->compat_mas && st->session) es_fire_event(st->session, MAS_EVENT_CONNECT, "status", "connected");
         if (st->ready_mode == ES_READY_CONNECT) ES_STORE(st->ready, SWITCH_TRUE);
         /* `connected` means what it says: the first time the handshake completes, not the
          * moment the stream was started. Later connections are `reconnected`, so an
@@ -1213,6 +1230,43 @@ static void es_scrub_credentials(switch_channel_t *channel)
     switch_channel_set_variable(channel, "EARSHOT_SESSION_CONFIG", NULL);
 }
 
+/* What a uuid_audio_stream caller configures through mod_audio_stream's own channel
+ * variables, mapped onto this module's settings so the same dialplan keeps working:
+ *   STREAM_EXTRA_HEADERS  JSON object of handshake headers; `Authorization` is sent, the
+ *                         others are not (the transport sends a fixed set of headers)
+ *   STREAM_HEART_BEAT     seconds between WebSocket pings; the connection is dropped after
+ *                         three intervals with no answer
+ *   EARSHOT_COMPAT_PLAYBACK=file  write each streamAudio block to a file and raise
+ *                         mod_audio_stream::play, as the community module does, instead of
+ *                         playing it here (what pipecat-freeswitch expects). The global
+ *                         variable of the same name sets it for the whole box. */
+static void es_compat_stream_vars(es_stream_t *st, switch_channel_t *channel)
+{
+    const char *hdrs = switch_channel_get_variable(channel, "STREAM_EXTRA_HEADERS");
+    const char *beat = switch_channel_get_variable(channel, "STREAM_HEART_BEAT");
+    const char *play = switch_channel_get_variable(channel, "EARSHOT_COMPAT_PLAYBACK");
+    if (hdrs && *hdrs && !st->auth[0]) {
+        cJSON *root = cJSON_Parse(hdrs), *it;
+        int others = 0;
+        cJSON_ArrayForEach(it, root) {
+            if (it->string && !strcasecmp(it->string, "Authorization") && it->valuestring)
+                switch_copy_string(st->auth, it->valuestring, sizeof st->auth);
+            else
+                others++;
+        }
+        if (others)
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                "earshot: STREAM_EXTRA_HEADERS: only Authorization is sent; %d other header(s) ignored "
+                "(use EARSHOT_META for caller context)\n", others);
+        if (root) cJSON_Delete(root);
+    }
+    if (beat && atoi(beat) > 0 && !st->ping_ms && !st->liveness_ms) {
+        st->ping_ms = atoi(beat) * 1000;
+        st->liveness_ms = st->ping_ms * 3;
+    }
+    if (play && !strcasecmp(play, "file")) st->compat_files = SWITCH_TRUE;
+}
+
 static switch_status_t es_start(switch_core_session_t *session, int argc, char **argv, switch_stream_handle_t *stream)
 {
     switch_status_t status = es_start_stream(session, argc, argv, stream);
@@ -1274,6 +1328,7 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
             if (md && *md) switch_copy_string(st->compat_metadata, md, sizeof st->compat_metadata);
             switch_channel_set_variable(channel, "EARSHOT_COMPAT_MAS", NULL);
             switch_channel_set_variable(channel, "EARSHOT_COMPAT_METADATA", NULL);
+            es_compat_stream_vars(st, channel);
         }
     }
 
@@ -1325,6 +1380,7 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
         es_proto_set_setvar_allow(st->proto_ctx, st->setvar_allow);  /* borrowed; st outlives the ctx */
         es_proto_set_cmd_policy(st->proto_ctx, st->dialplan_allow, st->record_dirs, st->media_schemes);
         es_proto_set_record_base(st->proto_ctx, SWITCH_GLOBAL_dirs.recordings_dir);
+        if (st->compat_files) es_proto_set_file_playback(st->proto_ctx, SWITCH_GLOBAL_dirs.temp_dir);
         es_scrub_credentials(channel);   /* both are copied now (st->auth above, the config just here) */
 
         /* module-side VAD runs on the channel-rate read stream */
@@ -1347,6 +1403,7 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
     st->sink.on_clear = es_sink_clear;
     st->sink.on_mark  = es_sink_mark;
     st->sink.on_json  = es_sink_json;
+    st->sink.on_play_file = es_sink_play_file;
     st->sink.on_dtmf  = es_sink_dtmf;
     st->sink.on_command = es_sink_command;
     st->sink.on_transcript = es_sink_transcript;
@@ -1773,6 +1830,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_earshot_load)
     switch_event_reserve_subclass(MAS_EVENT_JSON);
     switch_event_reserve_subclass(MAS_EVENT_DISCONNECT);
     switch_event_reserve_subclass(MAS_EVENT_ERROR);
+    switch_event_reserve_subclass(MAS_EVENT_PLAY);
+    switch_event_reserve_subclass(MAS_EVENT_CONNECT);
     switch_event_reserve_subclass(EARSHOT_EVENT_TRANSCRIPT);
 
     SWITCH_ADD_API(api_interface, "earshot", "Earshot audio-stream control", earshot_api_function, EARSHOT_SYNTAX);
@@ -1908,6 +1967,8 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_earshot_shutdown)
     switch_event_free_subclass(MAS_EVENT_JSON);
     switch_event_free_subclass(MAS_EVENT_DISCONNECT);
     switch_event_free_subclass(MAS_EVENT_ERROR);
+    switch_event_free_subclass(MAS_EVENT_PLAY);
+    switch_event_free_subclass(MAS_EVENT_CONNECT);
     switch_event_free_subclass(EARSHOT_EVENT_TRANSCRIPT);
     switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "mod_earshot shutdown\n");
     return SWITCH_STATUS_SUCCESS;

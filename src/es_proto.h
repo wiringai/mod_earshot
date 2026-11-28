@@ -83,6 +83,10 @@ typedef struct {
      * (e.g. {"control":{"command":"pickCall"}}), handed up so the module can surface
      * it as the mod_audio_stream::json event that existing controllers consume. */
     void (*on_json)(void *user, const char *text);
+    /* mod_audio_stream dialect, file playback mode: one block of agent audio was written to
+     * a file instead of being played. `json` is the body of the mod_audio_stream::play event
+     * the community module raises for it ({"audioDataType":..,"sampleRate":..,"file":..}). */
+    void (*on_play_file)(void *user, const char *json);
     /* STT transcript (assemblyai): recognized text; is_final marks an end-of-turn result. May be NULL. */
     void (*on_transcript)(void *user, const char *text, int is_final);
 } es_proto_sink_t;
@@ -113,6 +117,10 @@ void            es_proto_set_setvar_allow(es_proto_ctx_t *p, const char *csv);
  * use beyond the harmless built-ins (`media_schemes=`). See es_cmdguard.h. */
 void            es_proto_set_cmd_policy(es_proto_ctx_t *p, const char *dialplans_csv,
                                         const char *record_dirs_csv, const char *media_schemes_csv);
+/* mod_audio_stream dialect: write each `streamAudio` block to a file under `dir` and report
+ * it (sink->on_play_file) instead of playing it, as the community mod_audio_stream does.
+ * The files are removed when the ctx is destroyed. `dir` is borrowed; NULL = play in the module. */
+void            es_proto_set_file_playback(es_proto_ctx_t *p, const char *dir);
 /* Directory a relative `record` path is written under (borrowed; must outlive the ctx). */
 void            es_proto_set_record_base(es_proto_ctx_t *p, const char *dir);
 

@@ -34,6 +34,9 @@ struct es_proto_ctx {
     uint64_t        out_seq;    /* Twilio sequenceNumber */
     uint64_t        out_chunk;  /* Twilio media chunk */
     uint64_t        out_ts;     /* cumulative media timestamp (ms) */
+    const char     *file_dir;   /* mod_audio_stream dialect: write streamAudio blocks here instead of playing */
+    unsigned long   file_n;     /* blocks written so far; the community module numbers its files the same way */
+    char            file_ext[6][8]; /* the extensions used, to find the files again when the stream ends */
     volatile int    setup_done; /* gemini: the server answered `setup` with setupComplete; audio waits for it */
     es_codec_t      in_codec;   /* elevenlabs: the format the agent said its audio is in */
     int             fmt_warned; /* elevenlabs: a mismatch of the caller-audio format was already logged */
@@ -196,9 +199,33 @@ void es_proto_set_record_base(es_proto_ctx_t *p, const char *dir)
     if (p) p->record_base = (dir && *dir) ? dir : NULL;
 }
 
+void es_proto_set_file_playback(es_proto_ctx_t *p, const char *dir)
+{
+    if (p) p->file_dir = (dir && *dir) ? dir : NULL;
+}
+
+static void es_file_path(es_proto_ctx_t *p, unsigned long n, const char *ext, char *out, size_t olen)
+{
+    snprintf(out, olen, "%s/%s_%lu.tmp.%s", p->file_dir, p->channel_uuid, n, ext);
+}
+
+/* The files of a stream are FreeSWITCH's to play until the stream ends, then removed. */
+static void es_files_remove(es_proto_ctx_t *p)
+{
+    unsigned long n; int e; char path[512];
+    if (!p->file_dir) return;
+    for (n = 0; n < p->file_n; n++)
+        for (e = 0; e < 6 && p->file_ext[e][0]; e++) {
+            es_file_path(p, n, p->file_ext[e], path, sizeof path);
+            remove(path);
+        }
+    p->file_n = 0;
+}
+
 void es_proto_destroy(es_proto_ctx_t *p)
 {
     if (!p) return;
+    es_files_remove(p);
     if (p->rs_out) switch_resample_destroy(&p->rs_out);
     if (p->rs_in)  switch_resample_destroy(&p->rs_in);
     free(p->cfg);
@@ -416,6 +443,50 @@ void es_proto_tick(es_proto_ctx_t *p, es_ws_t *ws, long now_ms, int audio_sent)
         es_send_text_z(ws, "{\"type\":\"KeepAlive\"}");
         p->last_tx_ms = now_ms;
     }
+}
+
+/* mod_audio_stream dialect, file playback: what the community module does with a
+ * `streamAudio` message. The audio is written to <dir>/<uuid>_<n>.tmp.<ext> (r8, r16, ...
+ * for raw L16 at that rate; wav, mp3 or ogg as named) and announced, and something else
+ * plays the file: pipecat-freeswitch, for one, queues `playback` over the event socket. */
+static void es_compat_write_file(es_proto_ctx_t *p, const char *b64, const char *kind, long rate,
+                                 const es_proto_sink_t *sink)
+{
+    char ext[8], path[512], json[700], *raw;
+    size_t blen = strlen(b64), cap = blen / 4 * 3 + 4, nb, pad = 0, i;
+    int e;
+    FILE *f;
+    if (!blen || !sink->on_play_file) return;
+    if (!strcasecmp(kind, "raw")) {
+        if (rate <= 0) rate = p->rate;
+        if (rate % 1000 || rate > 48000) return;               /* r8, r16, r24, r32, r48 */
+        snprintf(ext, sizeof ext, "r%ld", rate / 1000);
+    } else if (!strcasecmp(kind, "wav") || !strcasecmp(kind, "mp3") || !strcasecmp(kind, "ogg")) {
+        for (i = 0; kind[i]; i++) ext[i] = (char) (kind[i] | 0x20);   /* lower case */
+        ext[i] = '\0';
+    } else {
+        return;
+    }
+    if (!(raw = malloc(cap))) return;
+    nb = switch_b64_decode((char *) b64, raw, cap);
+    if (blen >= 1 && b64[blen - 1] == '=') pad++;              /* see es_deliver_ulaw_b64 */
+    if (blen >= 2 && b64[blen - 2] == '=') pad++;
+    if (nb > blen / 4 * 3 - pad) nb = blen / 4 * 3 - pad;
+    es_file_path(p, p->file_n, ext, path, sizeof path);
+    if (nb && (f = fopen(path, "wb"))) {
+        size_t w = fwrite(raw, 1, nb, f);
+        if (fclose(f) == 0 && w == nb) {
+            for (e = 0; e < 6 && p->file_ext[e][0] && strcmp(p->file_ext[e], ext); e++) ;
+            if (e < 6 && !p->file_ext[e][0]) snprintf(p->file_ext[e], sizeof p->file_ext[0], "%s", ext);
+            p->file_n++;
+            snprintf(json, sizeof json, "{\"audioDataType\":\"%s\",\"sampleRate\":%ld,\"file\":\"%s\"}",
+                     ext[0] == 'r' ? "raw" : ext, rate > 0 ? rate : (long) p->rate, path);
+            sink->on_play_file(sink->user, json);
+        } else {
+            remove(path);
+        }
+    }
+    free(raw);
 }
 
 /* ElevenLabs names an audio format as "pcm_16000" or "ulaw_8000". Returns 1 and fills
@@ -843,6 +914,12 @@ void es_proto_on_text(es_proto_ctx_t *p, const char *data, size_t len, const es_
         cJSON *kind  = d ? cJSON_GetObjectItem(d, "audioDataType") : NULL;
         cJSON *rate  = d ? cJSON_GetObjectItem(d, "sampleRate") : NULL;
         const char *k = (kind && kind->valuestring) ? kind->valuestring : "raw";
+        if (p->file_dir) {
+            if (audio && audio->valuestring)
+                es_compat_write_file(p, audio->valuestring, k, rate ? (long) rate->valueint : 0, sink);
+            cJSON_Delete(root);
+            return;
+        }
         if (audio && audio->valuestring && !strcasecmp(k, "raw")) {
             /* raw = L16 at data.sampleRate (absent: the rate the stream was started with) */
             if (es_agent_rate(p, rate ? (long) rate->valueint : 0))

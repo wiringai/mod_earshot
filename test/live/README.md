@@ -36,6 +36,7 @@ libwebsockets (4.1.6 on Debian 12).
 | `liveness` | A silent agent is dropped after `liveness=`; one that only answers pings is kept |
 | `twilio` | `connected`, `start`, `media`, then `stop` as the last message before the close |
 | `adapters` | ElevenLabs audio in the format the agent announces, Gemini's wait for `setupComplete`, Deepgram's KeepAlive through a pause, Twilio's message numbering |
+| `compat` | The mod_audio_stream dialect both ways: played by the module, or written to files and announced with `mod_audio_stream::play` as the community module does, then played over the event socket |
 | `app` | The dialplan application, not only the API |
 | `pause_fanout` | `pause` and `resume`, and two streams on one call |
 | `verb_race` | 60 rounds of operator commands and caller digits racing a stop or a hangup |
@@ -45,6 +46,14 @@ libwebsockets (4.1.6 on Debian 12).
 
 After every scenario the rig checks that FreeSWITCH is still the same process and no
 channel is left.
+
+## A known artefact of the rig
+
+The calling leg's recording has one 40 ms hole in about half of all calls. It is there when
+FreeSWITCH plays a tone of its own with no stream at all (45 of 80 control calls), so it
+belongs to the call FreeSWITCH places to itself in a container, not to the module. The audio
+checks therefore measure the tone with one such hole allowed. With the module playing, the
+agent on time and every block received, the same hole showed in 5 of 80 calls.
 
 ## What it does not cover
 

@@ -41,7 +41,7 @@ AGENT_HZ = 440
 
 EVENTS = ("CHANNEL_HANGUP_COMPLETE CUSTOM earshot::connected earshot::reconnected "
           "earshot::disconnected earshot::error earshot::metrics earshot::ready "
-          "earshot::command earshot::dtmf")
+          "earshot::command earshot::dtmf mod_audio_stream::play mod_audio_stream::connect")
 
 
 # ----------------------------------------------------------------------------
@@ -92,11 +92,11 @@ class ESL:
                 ctype = hdr.get("Content-Type", "")
                 if ctype == "text/event-plain":
                     ev = {}
-                    for line in body.split("\n"):
-                        if not line:
-                            break
+                    head, _, rest = body.partition("\n\n")
+                    for line in head.split("\n"):
                         k, _, v = line.partition(": ")
                         ev[k] = urllib.parse.unquote(v)
+                    ev["_body"] = rest          # an event's own body (mod_audio_stream::play carries JSON there)
                     ev["_t"] = time.monotonic()
                     self.events.append(ev)
                     async with self._new:
@@ -114,6 +114,11 @@ class ESL:
 
     async def api(self, cmd, timeout=30):
         return await self._command("api " + cmd, timeout)
+
+    async def execute(self, uuid_, app, arg):
+        """Queue a dialplan application on a channel (sendmsg), as an event-socket player does."""
+        return await self._command(f"sendmsg {uuid_}\ncall-command: execute\nexecute-app-name: {app}\n"
+                                   f"execute-app-arg: {arg}\nevent-lock: true")
 
     def mark(self):
         return len(self.events)
@@ -442,8 +447,15 @@ def url(path):
     return f"ws://127.0.0.1:{AGENT_PORT}{path}"
 
 
-def heard_agent(rec):
-    """Longest stretch, in ms, of the agent's tone in what the calling leg received."""
+def heard_agent(rec, total=False):
+    """Longest stretch, in ms, of the agent's tone in what the calling leg received
+    (with total=True: all of it, however many stretches it came in).
+
+    One 100 ms window that is not tone, between two that are, does not end the stretch (and
+    is not counted). On this rig the calling leg's recording has a single 40 ms hole in about
+    half of all calls, also when FreeSWITCH plays a tone of its own with no stream at all
+    (45 of 80 control calls): it belongs to the self-call, not to what is under test.
+    """
     try:
         w = wave.open(rec, "rb")
         pcm = w.readframes(w.getnframes())
@@ -451,13 +463,16 @@ def heard_agent(rec):
         w.close()
     except (OSError, wave.Error, EOFError):
         return -1
-    best = run = 0
     step = rate // 10 * 2
-    for i in range(0, len(pcm) - step + 1, step):
-        hz = dominant_hz(pcm[i:i + step], rate)
-        run = run + 100 if abs(hz - AGENT_HZ) < 25 else 0
+    is_tone = [abs(dominant_hz(pcm[i:i + step], rate) - AGENT_HZ) < 25 for i in range(0, len(pcm) - step + 1, step)]
+    best = run = 0
+    for i, hit in enumerate(is_tone):
+        if hit:
+            run += 100
+        elif not (run and i + 1 < len(is_tone) and is_tone[i + 1] and is_tone[i - 1]):
+            run = 0
         best = max(best, run)
-    return best
+    return 100 * sum(is_tone) if total else best
 
 
 # ----------------------------------------------------------------------------
@@ -1046,6 +1061,93 @@ async def s_adapters(rig):
     await rig.settle()
 
 
+async def s_compat(rig):
+    """The mod_audio_stream dialect: played by the module, or written to files as the community module does."""
+    esl, agent = rig.esl, rig.agent
+
+    async def stream_audio(conn, ms=3000, block_ms=40, lead=0.3):
+        """What an agent written for mod_audio_stream sends: streamAudio blocks of raw L16.
+
+        Sent `lead` seconds ahead of real time, as a speech synthesizer delivers it."""
+        phase = 0
+        t0 = time.monotonic()
+        try:
+            for i in range(ms // block_ms):
+                pcm, phase = tone(AGENT_HZ, block_ms, phase=phase)
+                await conn.ws.send(json.dumps({"type": "streamAudio", "data": {
+                    "audioDataType": "raw", "sampleRate": 8000, "audioData": base64.b64encode(pcm).decode()}}))
+                await asyncio.sleep(max(0.0, t0 + (i + 1) * block_ms / 1000 - lead - time.monotonic()))
+        except websockets.ConnectionClosed:
+            pass
+
+    async def talk_after_hello(conn):
+        await asyncio.sleep(0.5)
+        await stream_audio(conn)
+
+    # 1. file playback: this test plays the files over the event socket, the way
+    #    pipecat-freeswitch does (subscribe to mod_audio_stream::play, queue `playback`).
+    agent.on("/compat-files", talk_after_hello)
+    m = esl.mark()
+    a, b, rec = await rig.call("compatfiles", record=True)
+    conn = await agent.wait_conn("/compat-files")
+    if rig.check("[files] the agent is connected", conn is not None):
+        rig.check("[files] STREAM_EXTRA_HEADERS delivered the Authorization header",
+                  conn.headers.get("authorization") == "Bearer rig-token", str(conn.headers.get("authorization")))
+        queued, deadline = 0, time.monotonic() + 4.5
+        files = []
+        while time.monotonic() < deadline:
+            plays = esl.find(m, "mod_audio_stream::play", **{"Unique-ID": b})
+            for ev in plays[queued:]:
+                try:
+                    files.append(json.loads(ev["_body"]))
+                except ValueError:
+                    files.append({})
+                await esl.execute(b, "playback", files[-1].get("file", ""))
+            queued = len(plays)
+            await asyncio.sleep(0.01)
+        first = conn.texts[0][1] if conn.texts else None
+        rig.check("[files] the first message to the agent is the metadata (the channel UUID)", str(first) == b, str(first)[:60])
+        rig.check("[files] every block was announced with mod_audio_stream::play (75 blocks)", len(files) == 75, f"{len(files)}")
+        names = [f.get("file", "") for f in files]
+        rig.check("[files] the files are <temp>/<uuid>_<n>.tmp.r8, numbered from 0 in order",
+                  names == [f"/tmp/{b}_{n}.tmp.r8" for n in range(len(names))], str(names[:2]))
+        rig.check("[files] the event body names the type and rate too",
+                  bool(files) and files[0].get("audioDataType") == "raw" and files[0].get("sampleRate") == 8000, str(files[:1]))
+        rig.check("[files] each file holds its 40 ms of 16-bit audio",
+                  bool(names) and all(os.path.getsize(n) == 640 for n in names if os.path.exists(n)) and os.path.exists(names[0]))
+        await esl.api(f"uuid_record {a} stop {rec}")
+        # All of the tone, not its longest stretch: here the files are played by this test over
+        # the event socket, one `playback` per 40 ms file, and a seam between two is the player's.
+        ms = heard_agent(rec, total=True)
+        rig.check("[files] played over the event socket, the caller hears the 3 s tone", 2600 <= ms <= 3300, f"{ms} ms")
+        r = await esl.api(f'uuid_audio_stream {b} send_text {{"event":"dtmf","digit":"5"}}')
+        rig.check("[files] send_text reaches the agent (how pipecat-freeswitch forwards DTMF)",
+                  r.startswith("+OK") and await conn.wait_text(2, event="dtmf", digit="5") is not None, r)
+        await rig.hangup(b)
+        await conn.wait_closed(3)
+        await asyncio.sleep(0.3)
+        rig.check("[files] the call's files are removed when the stream ends",
+                  not [n for n in names if os.path.exists(n)])
+    await rig.hangup(a, b)
+
+    # 2. the default: the module plays the audio itself; nobody has to.
+    agent.on("/compat-module", talk_after_hello)
+    m = esl.mark()
+    a, b, rec = await rig.call("compatmodule", record=True)
+    conn = await agent.wait_conn("/compat-module")
+    if rig.check("[module] the agent is connected", conn is not None):
+        await asyncio.sleep(4.5)
+        await esl.api(f"uuid_record {a} stop {rec}")
+        ms = heard_agent(rec)
+        rig.check("[module] with nothing playing files, the caller hears the 3 s tone", 2600 <= ms <= 3300, f"{ms} ms")
+        rig.check("[module] no mod_audio_stream::play event is raised and no file written",
+                  not esl.find(m, "mod_audio_stream::play") and not [f for f in os.listdir("/tmp") if f.startswith(b)])
+        rig.check("[module] mod_audio_stream::connect was raised", len(esl.find(m, "mod_audio_stream::connect")) == 1)
+        rig.check("[module] the agent receives the caller's audio as binary 16-bit frames (320 bytes each)",
+                  conn.frames > 150, f"{conn.frames} frames")
+    await rig.settle()
+
+
 async def s_app(rig):
     """The stream started from the dialplan application instead of the API."""
     esl, agent = rig.esl, rig.agent
@@ -1144,12 +1246,18 @@ async def s_churn(rig, calls=150, at_once=10):
     codes = sorted(set(c.close_code for c in conns))
     rig.check("every stream closed with 1000", codes == [1000], str(codes))
     rig.check("the thread count is back where it was", thr2 <= thr0 + 2, f"{thr0} -> {thr2}")
-    plain = max(rss1 - rss0, rss3 - rss2) / calls
+    # Resident memory is a noisy witness: the allocator hands pages back late, so a batch can
+    # look expensive and the next one negative. What a leak cannot do is give memory back, so
+    # the streamed batch is judged together with the plain batch that follows it, against the
+    # plain batch before it.
+    before = (rss1 - rss0) / calls
     streamed = (rss2 - rss1) / calls
-    rig.check("calls with a stream grow memory no more than calls without one (within 10 kB a call)",
-              streamed <= plain + 10, f"{streamed:+.1f} kB a call with, {plain:+.1f} without")
-    rig.note(f"resident memory per call: {(rss1 - rss0) / calls:+.1f} kB without a stream, {streamed:+.1f} with, "
-             f"{(rss3 - rss2) / calls:+.1f} without again; threads {thr0} -> {thr2}")
+    after = (rss3 - rss2) / calls
+    rig.check("calls with a stream leave no more memory behind than calls without one",
+              streamed + after <= 2 * max(before, 0) + 10,
+              f"per call: {before:+.1f} kB plain, then {streamed:+.1f} streamed, then {after:+.1f} plain")
+    rig.note(f"resident memory per call: {before:+.1f} kB without a stream, {streamed:+.1f} with, "
+             f"{after:+.1f} without again; threads {thr0} -> {thr2}")
     await rig.settle()
 
 
@@ -1178,7 +1286,7 @@ async def s_unload(rig):
 SCENARIOS = [
     ("basic", s_basic), ("hangup", s_hangup), ("stop_mid_playback", s_stop_mid_playback),
     ("commands", s_commands), ("unreachable", s_unreachable), ("reconnect", s_reconnect),
-    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("app", s_app), ("pause_fanout", s_pause_fanout),
+    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("compat", s_compat), ("app", s_app), ("pause_fanout", s_pause_fanout),
     ("verb_race", s_verb_race), ("agent_race", s_agent_race), ("churn", s_churn), ("unload", s_unload),
 ]
 

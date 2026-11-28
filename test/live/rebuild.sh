@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Inside the rig container: rebuild mod_earshot from /src and load the new build.
 set -euo pipefail
-P='JambonzR0ck$'
+P="${FS_PASSWORD:-JambonzR0ck\$}"
 rm -rf /w/src /w/CMakeLists.txt && mkdir -p /w && cp -r /src/src /src/CMakeLists.txt /w/ && cp /src/test/live/live_test.py /w/
 cd /w
 cmake -S . -B build -DEARSHOT_TESTS=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo ${EXTRA_CMAKE:-} >/dev/null

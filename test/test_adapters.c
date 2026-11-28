@@ -1,3 +1,4 @@
+#define _XOPEN_SOURCE 700   /* mkdtemp */
 /* What each vendor adapter puts on the wire, and what it does with the vendor's replies,
  * checked against the vendors' published message references.
  *
@@ -7,6 +8,7 @@
  *   ElevenLabs  the agent's audio is played in the format the agent announces, not the
  *               one the stream was started with
  *   Deepgram    one KeepAlive every 8 seconds while no audio is sent, none while it is
+ *   mod_audio_stream dialect   streamAudio played, or written to files and announced
  *
  * Runs on the test-only <switch.h> stub: no FreeSWITCH, no network. */
 #include <switch.h>
@@ -15,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static char   sent[64][512];
 static int    nsent, nbin;
@@ -36,6 +39,10 @@ static void reset(void) { nsent = 0; nbin = 0; }
 static size_t ngot, calls;
 static void on_audio(void *u, const int16_t *p, size_t n) { (void) u; (void) p; ngot += n; calls++; }
 static void nc(void *u) { (void) u; }
+
+static int  nplay;
+static char last_play[700];
+static void on_play(void *u, const char *json) { (void) u; nplay++; snprintf(last_play, sizeof last_play, "%s", json); }
 
 static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("    !! FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -167,6 +174,36 @@ int main(void)
         for (t = 1000; t < 61000; t += 20) es_proto_tick(p, WS, t, 0);
         CHECK(nsent == 0, "other protocols send nothing of the kind (%d messages)", nsent);
         es_proto_destroy(p);
+    }
+
+    printf("mod_audio_stream dialect: streamAudio written to files and announced, when asked\n");
+    {
+        es_proto_ctx_t *p = es_proto_create(ES_PROTO_NATIVE, ES_CODEC_L16, 8000, 8000, "c", "UUID-9", 0);
+        unsigned char raw[320]; char b64[512], msg[800], path[64], dir[] = "/tmp/earshot-test-XXXXXX";
+        FILE *f; long size = -1;
+        memset(raw, 7, sizeof raw);
+        switch_b64_encode_real(raw, sizeof raw, b64, sizeof b64);
+        snprintf(msg, sizeof msg, "{\"type\":\"streamAudio\",\"data\":{\"audioDataType\":\"raw\",\"sampleRate\":16000,"
+                                  "\"audioData\":\"%s\"}}", b64);
+        sink.on_play_file = on_play;
+
+        nplay = 0; ngot = 0; es_proto_on_text(p, msg, strlen(msg), &sink);
+        CHECK(nplay == 0 && ngot > 0, "by default the audio is played, not written (%d files, %zu samples)", nplay, ngot);
+
+        CHECK(mkdtemp(dir) != NULL, "no temporary directory");
+        es_proto_set_file_playback(p, dir);
+        nplay = 0; ngot = 0;
+        es_proto_on_text(p, msg, strlen(msg), &sink); es_proto_on_text(p, msg, strlen(msg), &sink);
+        CHECK(nplay == 2 && ngot == 0, "in file mode each block is announced and none is played (%d, %zu)", nplay, ngot);
+        snprintf(path, sizeof path, "%s/UUID-9_1.tmp.r16", dir);
+        CHECK(strstr(last_play, path) && strstr(last_play, "\"audioDataType\":\"raw\"") && strstr(last_play, "\"sampleRate\":16000"),
+              "the second block must be announced as %s: %s", path, last_play);
+        if ((f = fopen(path, "rb"))) { fseek(f, 0, SEEK_END); size = ftell(f); fclose(f); }
+        CHECK(size == 320, "the file must hold the 320 bytes sent, holds %ld", size);
+        es_proto_destroy(p);
+        CHECK(!(f = fopen(path, "rb")), "the files must be removed with the stream");
+        if (f) fclose(f);
+        rmdir(dir);
     }
 
     printf(fails ? "\nFAILED: %d check(s)\n" : "\nok\n", fails);

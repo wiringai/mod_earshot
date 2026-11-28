@@ -259,6 +259,23 @@ still-loaded `mod_audio_stream`.
 <!-- uuid_audio_stream <uuid> start|stop|pause|resume|send_text ... -->
 ```
 
+The agent's `streamAudio` is **played by the module**. For software that expects the community
+module's behaviour instead (each block written to a file and announced with `mod_audio_stream::play`,
+to be played over the event socket, as [pipecat-freeswitch](https://github.com/marujofln/pipecat-freeswitch)
+does), set `EARSHOT_COMPAT_PLAYBACK=file`. `STREAM_EXTRA_HEADERS` (the `Authorization` header) and
+`STREAM_HEART_BEAT` are honoured. Details in [docs/API.md](docs/API.md#compatibility).
+
+**Pipecat on FreeSWITCH, two ways:**
+
+| | `proto=pipecat` | pipecat-freeswitch + `EARSHOT_COMPAT_PLAYBACK=file` |
+|---|---|---|
+| Pipecat side | the built-in `ProtobufFrameSerializer` | the `pipecat-freeswitch` package, unchanged |
+| Who plays the bot's audio | the module, in the call's media path | the package, one `playback` per block over the event socket |
+| Event-socket connection per call | none | one |
+| Temporary files | none | one per block of audio |
+| Barge-in | the interruption frame empties the module's buffer | `uuid_break all` from the package |
+| Hang-up at the end, DTMF into the pipeline | your application (the control channel has `hangup`; digits arrive as `{"type":"dtmf"}` text) | done by the package |
+
 ## 13. Multi-stream fan-out  ✓
 
 One caller, many sinks. Start several named streams on the same channel — a bidirectional **agent**
