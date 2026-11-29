@@ -5,6 +5,8 @@
 #   test/live/run.sh basic twilio         only these (test/live/run.sh --list)
 #   test/live/run.sh --asan               the module built with AddressSanitizer
 #   test/live/run.sh --keep basic         leave the container up afterwards (es-live)
+#   test/live/run.sh --up                 bring the rig up with the module loaded, run nothing
+#                                         (RIG_DOCKER_ARGS adds arguments to its `docker run`)
 #
 # Needs Docker and nothing else: no SignalWire token, no carrier, no agent keys.
 # Exit status is the test's: 0 all passed, 1 a check failed, 2 the rig did not come up.
@@ -13,11 +15,12 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 NAME="${NAME:-es-live}"
 P='JambonzR0ck$'
-ASAN=0; KEEP=0; ARGS=()
+ASAN=0; KEEP=0; UP=0; ARGS=()
 for a in "$@"; do
   case "$a" in
     --asan) ASAN=1 ;;
     --keep) KEEP=1 ;;
+    --up) UP=1; KEEP=1 ;;
     *) ARGS+=("$a") ;;
   esac
 done
@@ -34,7 +37,7 @@ if [[ "$ASAN" -eq 1 ]]; then
   BUILD_ENV+=(-e "CFLAGS=-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer -g")
 fi
 
-docker run -d --name "$NAME" -v "$REPO":/src:ro ${RUN_ENV[@]+"${RUN_ENV[@]}"} es-live freeswitch -g -l info >/dev/null \
+docker run -d --name "$NAME" -v "$REPO":/src:ro ${RIG_DOCKER_ARGS:-} ${RUN_ENV[@]+"${RUN_ENV[@]}"} es-live freeswitch -g -l info >/dev/null \
   || { echo "FATAL: could not start the rig container"; exit 2; }
 cleanup() { [[ "$KEEP" -eq 1 ]] || docker rm -f "$NAME" >/dev/null 2>&1; }
 trap cleanup EXIT
@@ -48,6 +51,8 @@ done
 
 docker exec "${BUILD_ENV[@]}" "$NAME" /src/test/live/rebuild.sh >/dev/null \
   || { echo "FATAL: mod_earshot did not build or load"; docker exec "$NAME" cat /tmp/build.log 2>/dev/null | tail -20; exit 2; }
+
+[[ "$UP" -eq 1 ]] && exit 0
 
 docker exec -e LD_PRELOAD= "$NAME" bash -c 'cd /w && python3 -W ignore live_test.py "$@"' _ ${ARGS[@]+"${ARGS[@]}"}
 rc=$?

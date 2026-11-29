@@ -263,7 +263,8 @@ The agent's `streamAudio` is **played by the module**. For software that expects
 module's behaviour instead (each block written to a file and announced with `mod_audio_stream::play`,
 to be played over the event socket, as [pipecat-freeswitch](https://github.com/marujofln/pipecat-freeswitch)
 does), set `EARSHOT_COMPAT_PLAYBACK=file`. `STREAM_EXTRA_HEADERS` (the `Authorization` header) and
-`STREAM_HEART_BEAT` are honoured. Details in [docs/API.md](docs/API.md#compatibility).
+`STREAM_HEART_BEAT` are honoured. Details in [docs/API.md](docs/API.md#compatibility). The package's
+own test bot runs against the module in `test/live/pipecat_freeswitch.sh`.
 
 **Pipecat on FreeSWITCH, two ways:**
 
@@ -274,6 +275,8 @@ does), set `EARSHOT_COMPAT_PLAYBACK=file`. `STREAM_EXTRA_HEADERS` (the `Authoriz
 | Event-socket connection per call | none | one |
 | Temporary files | none | one per block of audio |
 | Barge-in | the interruption frame empties the module's buffer | `uuid_break all` from the package |
+| Caller audio while the bot speaks | all of it reaches the pipeline | part is lost at each `playback` start: use the package's `lookahead()` (measured: about 80% arrives with it, about a quarter without) |
+| Reconnect to the bot | yes, by default | no: each connection is a new call to the package |
 | Hang-up at the end, DTMF into the pipeline | your application (the control channel has `hangup`; digits arrive as `{"type":"dtmf"}` text) | done by the package |
 
 ## 13. Multi-stream fan-out  ✓

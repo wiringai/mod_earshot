@@ -64,5 +64,28 @@
       </condition>
     </extension>
 
+    <!-- For test/live/pipecat_freeswitch.sh only: the dialplan of the pipecat-freeswitch
+         package's own bench (its bot listens on 8766 and wants this token), plus the one
+         variable. `pcfsmodule` leaves the variable out, to show what the package then does. -->
+    <extension name="pcfs">
+      <condition field="destination_number" expression="^pcfs$">
+        <action application="answer"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer bench-token"}'/>
+        <action application="set" data="STREAM_HEART_BEAT=15"/>
+        <action application="set" data="EARSHOT_COMPAT_PLAYBACK=file"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:8766/ws mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+    <extension name="pcfs_module">
+      <condition field="destination_number" expression="^pcfsmodule$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer bench-token"}'/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:8766/ws mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
   </context>
 </include>

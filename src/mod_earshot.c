@@ -1239,7 +1239,8 @@ static void es_scrub_credentials(switch_channel_t *channel)
  *   EARSHOT_COMPAT_PLAYBACK=file  write each streamAudio block to a file and raise
  *                         mod_audio_stream::play, as the community module does, instead of
  *                         playing it here (what pipecat-freeswitch expects). The global
- *                         variable of the same name sets it for the whole box. */
+ *                         variable of the same name sets it for the whole box. A lost
+ *                         connection is then not reopened, as with that module. */
 static void es_compat_stream_vars(es_stream_t *st, switch_channel_t *channel)
 {
     const char *hdrs = switch_channel_get_variable(channel, "STREAM_EXTRA_HEADERS");
@@ -1422,7 +1423,13 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
         memset(&o, 0, sizeof o);
         o.url              = st->url;
         o.auth             = st->auth[0] ? st->auth : NULL;
-        o.reconnect        = switch_true(switch_channel_get_variable(channel, "EARSHOT_NO_RECONNECT")) ? 0 : 1;
+        {   /* Reconnect unless told not to. With file playback the default is the other way
+             * round: an agent written for the community module takes every connection for a
+             * new call (a second greeting, a second player on the same channel), and that
+             * module never reconnects. EARSHOT_NO_RECONNECT=false asks for it all the same. */
+            const char *nr = switch_channel_get_variable(channel, "EARSHOT_NO_RECONNECT");
+            o.reconnect = (nr && *nr) ? !switch_true(nr) : !st->compat_files;
+        }
         /* Timers: the start option wins, else the channel variable, else the default. */
         o.connect_timeout_ms = st->connect_timeout_ms ? st->connect_timeout_ms
                              : es_timer_ms(switch_channel_get_variable(channel, "EARSHOT_CONNECT_TIMEOUT"));

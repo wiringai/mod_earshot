@@ -184,7 +184,7 @@ stream.
 | `EARSHOT_KEEP_CREDENTIAL_VARS` | `true` leaves the two variables above on the channel after `start` (they then appear in every event and in the CDR) |
 | `EARSHOT_META` | opaque caller context → `X-Earshot-Meta` handshake header (see [Caller context](#caller-context)) |
 | `EARSHOT_GREETING` | welcome-audio file path (alternative to `greeting=` for paths with spaces) |
-| `EARSHOT_NO_RECONNECT` | disable auto-reconnect (default: reconnect with jittered backoff) |
+| `EARSHOT_NO_RECONNECT` | disable auto-reconnect (default: reconnect with jittered backoff; with `EARSHOT_COMPAT_PLAYBACK=file` the default is no reconnect, and `false` here turns it on) |
 | `EARSHOT_CONNECT_TIMEOUT` | seconds one connection attempt may take before it is abandoned (default 20, range 1 to 120); the `connect_timeout=` start option wins |
 | `EARSHOT_LIVENESS` | seconds a connected agent may send nothing, not even a pong, before it is dropped (default 20, minimum 2; `off` disables); the `liveness=` start option wins |
 | `EARSHOT_PING` | seconds between WebSocket pings (default 5, minimum 1, at most half of the liveness window); the `ping=` start option wins |
@@ -242,3 +242,15 @@ before `uuid_audio_stream ... start` (or the global variable of that name, for t
 module does exactly that: file names, numbering from 0, event body, `raw` as `.r8`/`.r16`/`.r24`/`.r32`/`.r48`,
 `wav`/`mp3`/`ogg` written as sent, files removed when the stream ends. In this mode the module plays
 nothing and `clear_playback` has nothing to clear: playback and barge-in belong to whoever plays the files.
+A connection that is lost is not reopened either, as with that module (`mod_audio_stream::disconnect`
+or `::error` says so): software written for it takes each connection for a new call, and would greet the
+caller again. `EARSHOT_NO_RECONNECT=false` turns reconnecting back on.
+
+Checked against pipecat-freeswitch 0.3.0 itself (its own test bot, on Pipecat 1.17, in
+`test/live/pipecat_freeswitch.sh`): the bot's speech is heard in full and the hang-up follows it, an
+interruption stops playback, and keys pressed by the caller reach the pipeline. Two things that come with
+file playback and are not this module's to change: FreeSWITCH discards a little of the caller's audio every
+time a `playback` starts, so with the package's fixed 40 ms blocks only about a quarter of what the caller
+says while the bot is speaking reaches the pipeline (about 80% with the package's `lookahead()` processor,
+which the package recommends); and without the variable the package does not work: it waits 30 s for files
+that never come before it hangs up, and its interruption stops nothing.

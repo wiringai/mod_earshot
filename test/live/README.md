@@ -55,6 +55,20 @@ belongs to the call FreeSWITCH places to itself in a container, not to the modul
 checks therefore measure the tone with one such hole allowed. With the module playing, the
 agent on time and every block received, the same hole showed in 5 of 80 calls.
 
+## The real pipecat-freeswitch package
+
+```
+test/live/pipecat_freeswitch.sh
+```
+
+Not part of `run.sh`, because it downloads and runs third-party code (in a container): the
+[pipecat-freeswitch](https://github.com/marujofln/pipecat-freeswitch) package at a pinned commit, and
+Pipecat from PyPI. It starts that package's own test bot (a real Pipecat pipeline with its
+`FreeSWITCHFrameSerializer`, no AI services) next to the rig and places calls to it through the module
+with `EARSHOT_COMPAT_PLAYBACK=file`: the bot speaks and hangs up, is interrupted, listens, and receives
+keys. A last scenario leaves the variable out and measures what then goes wrong. About four minutes.
+`PCFS_REPO=<checkout>` uses a copy you already have, `PCFS_REF=<commit>` another version.
+
 ## What it does not cover
 
 - TLS (`wss://`) and client certificates: see `test/mtls`.

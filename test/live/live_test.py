@@ -41,7 +41,8 @@ AGENT_HZ = 440
 
 EVENTS = ("CHANNEL_HANGUP_COMPLETE CUSTOM earshot::connected earshot::reconnected "
           "earshot::disconnected earshot::error earshot::metrics earshot::ready "
-          "earshot::command earshot::dtmf mod_audio_stream::play mod_audio_stream::connect")
+          "earshot::command earshot::dtmf mod_audio_stream::play mod_audio_stream::connect "
+          "mod_audio_stream::disconnect")
 
 
 # ----------------------------------------------------------------------------
@@ -1123,8 +1124,14 @@ async def s_compat(rig):
         r = await esl.api(f'uuid_audio_stream {b} send_text {{"event":"dtmf","digit":"5"}}')
         rig.check("[files] send_text reaches the agent (how pipecat-freeswitch forwards DTMF)",
                   r.startswith("+OK") and await conn.wait_text(2, event="dtmf", digit="5") is not None, r)
+        # An agent written for the community module takes every connection for a new call,
+        # and that module never reopens one: neither does this mode.
+        m2 = esl.mark()
+        await conn.ws.close()
+        again = await agent.wait_conn("/compat-files", timeout=2.5, nth=2)
+        rig.check("[files] a connection the agent closed is not reopened, and mod_audio_stream::disconnect says so",
+                  again is None and len(esl.find(m2, "mod_audio_stream::disconnect", **{"Unique-ID": b})) == 1)
         await rig.hangup(b)
-        await conn.wait_closed(3)
         await asyncio.sleep(0.3)
         rig.check("[files] the call's files are removed when the stream ends",
                   not [n for n in names if os.path.exists(n)])

@@ -11,7 +11,10 @@ All notable changes to Earshot (`mod_earshot`). Format follows
   written to `<temp_dir>/<uuid>_<n>.tmp.<ext>` and announced with `mod_audio_stream::play`, and
   the module plays nothing: what software written for that module expects, such as
   pipecat-freeswitch, which plays the files over the event socket. The default is unchanged:
-  the module plays the audio itself.
+  the module plays the audio itself. In this mode a lost connection is not reopened (that
+  module never does, and its agents take each connection for a new call);
+  `EARSHOT_NO_RECONNECT=false` turns it back on. Checked against pipecat-freeswitch 0.3.0's
+  own test bot: `test/live/pipecat_freeswitch.sh`.
 - The compat shim reads `STREAM_EXTRA_HEADERS` (the `Authorization` header) and
   `STREAM_HEART_BEAT`, and raises `mod_audio_stream::connect`.
 - **A live test rig**: `test/live/run.sh` runs real calls through the module on a real
