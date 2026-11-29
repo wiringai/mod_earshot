@@ -20,7 +20,7 @@ tooling never delivered.
 |---|---|
 | Transport | Full-duplex WebSocket (ws/wss), own service thread, never blocks the media path |
 | Protocols | `native`, `twilio`, `openai`, `deepgram`, `vapi`, `elevenlabs`, `gemini`, `pipecat`, `assemblyai` + `cartesia` (STT) |
-| Audio | G.711 µ-law/a-law + L16; transparent resampling 8 k ↔ 16 k ↔ 24 k |
+| Audio | G.711 µ-law/a-law + L16, Opus for `proto=native`; transparent resampling 8 k ↔ 16 k ↔ 24 k |
 | Turn-taking | Module-side VAD endpointing + speech events, ready-gate, barge-in (`flush` / `clear`), Twilio mark echo |
 | Fan-out | Many named streams per channel (`id=`); `dir=in` read-only forks (transcription + supervisor) |
 | Call control | Agent-driven control channel (transfer, hangup, DTMF, play, record, …) |
@@ -69,8 +69,11 @@ base64, and the session handshake.
 - Twilio **marks echo at their position** in the audio, in order (agents that wait on marks work; marks
   on audio discarded by a clear are echoed at once, as Twilio does).
 - OpenAI negotiates the `realtime` WebSocket subprotocol automatically (auth via `EARSHOT_AUTH`).
-- ElevenLabs' `ping` keepalive is answered with `pong` automatically (no dropped sessions).
-- Gemini's asymmetric rates (16 kHz in / 24 kHz out) are resampled transparently to the channel.
+- ElevenLabs' `ping` keepalive is answered with `pong` automatically (no dropped sessions), and its
+  audio is played in the format the agent announces at connect (`pcm_<rate>` or `ulaw_8000`).
+- Gemini's asymmetric rates (16 kHz in / 24 kHz out) are resampled transparently to the channel; caller
+  audio is held until the server's `setupComplete`.
+- Deepgram's Voice Agent is sent a `KeepAlive` every 8 seconds while a stream is paused or masked.
 - Pipecat frames are hand-encoded protobuf — the codec is a pure-C unit (`es_pb`) with its own tests.
 - `openai`/`deepgram`/`gemini`/`elevenlabs` session config (voice/model/keys/prompt) defaults to an
   audio-format handshake, or supply a full JSON via the `EARSHOT_SESSION_CONFIG` channel variable.
@@ -84,6 +87,15 @@ base64, and the session handshake.
 
 ```
 start ... codec=l16 rate=24000     # pcm16 agent; earshot resamples from the 8k channel
+```
+
+- **Opus** (`codec=opus`, `proto=native`) for a link where 64 kbit/s per call is too much: one
+  Opus packet per binary message, both ways. Measured on the test rig: 7 to 16 kbit/s of caller
+  audio in place of 64. `opus_bitrate=` and `opus_frame=20|40|60` tune it; details and the cost
+  in CPU in [docs/API.md](docs/API.md#opus).
+
+```
+start ... codec=opus rate=16000 opus_bitrate=16000
 ```
 
 ## 4. Ready-gate  ✓
@@ -205,12 +217,20 @@ caller→agent audio froze completely (0 frames) while masked, then resumed.
   on-demand (`earshot <uuid> metrics` returns JSON). Fields: `tx/rx-frames`, `tx/rx-bytes`,
   `play-drops`, `commands`, `play-buffered`, `ws-connected`, `ws-reconnects`, `ws-queue-drops`,
   `duration-ms`, `speech-starts`, `talking`, `dtmf`, `masking`.
+- **Prometheus exporter**: `tools/earshot_exporter.py` serves these events as `/metrics`
+  (labels: adapter and error reason only). See [docs/API.md](docs/API.md#prometheus-exporter).
 - **Latency KPIs** — the numbers voice teams optimize, in the same metrics: `first-audio-ms`
-  (stream start → agent's first audio), `response-ms` / `response-ms-max` (caller stops speaking →
-  agent's first audio, per turn — uses the VAD) + `turns`, and `ws-rtt-ms` (a WebSocket ping/pong
-  every 5 s). Validated live: first-audio ≈ 65 ms and RTT = 1 ms against a localhost agent.
-- **Lifecycle events**: `earshot::connected`, `earshot::ready`, `earshot::command`, `earshot::dtmf`,
-  `earshot::speech_started`, `earshot::speech_stopped` (all subclasses reserved, so ESL subscribers receive them).
+  (stream start → agent's first audio), `response-ms` / `response-ms-max` (the caller's last sound →
+  the agent's first audible audio played, per turn — uses the VAD) + `turns`, and `ws-rtt-ms` (a
+  WebSocket ping/pong every 5 s).
+- **The caller's wait, turn by turn** — an `earshot::turn` event per answered turn, where in the
+  stream the longest wait was (`response-max-at-ms`), stops with the agent still talking
+  (`overlaps`), and the wait a caller hung up on (`waiting-ms` on the final event). Silence from
+  the agent is not counted as an answer. `vad=on` alone measures without touching the call; for a
+  `uuid_audio_stream` controller set `EARSHOT_COMPAT_OPTIONS=vad=on`. See
+  [docs/API.md](docs/API.md#the-callers-wait). Validated live: first-audio ≈ 65 ms and RTT = 1 ms against a localhost agent.
+- **Lifecycle events**: `earshot::connected`, `earshot::reconnected`, `earshot::ready`, `earshot::command`, `earshot::dtmf`,
+  `earshot::speech_started`, `earshot::speech_stopped`, `earshot::turn` (all subclasses reserved, so ESL subscribers receive them).
 - **`earshot <uuid> status`** — quick liveness JSON.
 
 ```
@@ -229,6 +249,11 @@ start ... metrics=10          # emit earshot::metrics every 10s
 
 ```
 EARSHOT_NO_RECONNECT=true     # channel var to disable auto-reconnect (backpressure is automatic drop-oldest)
+connect_timeout=45            # start option (or EARSHOT_CONNECT_TIMEOUT): give a slow-starting agent 45 s per attempt (default 20)
+liveness=60 ping=10           # start options (or EARSHOT_LIVENESS / EARSHOT_PING): drop a silent agent after 60 s (default 20; liveness=off disables)
+reconnect_max=5               # start option (or EARSHOT_RECONNECT_MAX): stop after 5 failed attempts in a row
+reconnect_deadline=15         # start option (or EARSHOT_RECONNECT_DEADLINE): stop once the agent has been gone 15 s
+                              # either way: one earshot::error reason=gave_up, and earshot_failed=true for the dialplan
 ```
 
 ## 11. Correlation-first  ✓
@@ -250,6 +275,26 @@ still-loaded `mod_audio_stream`.
 <action application="audio_stream" data="start wss://agent/ws mono 16k"/>
 <!-- uuid_audio_stream <uuid> start|stop|pause|resume|send_text ... -->
 ```
+
+The agent's `streamAudio` is **played by the module**. For software that expects the community
+module's behaviour instead (each block written to a file and announced with `mod_audio_stream::play`,
+to be played over the event socket, as [pipecat-freeswitch](https://github.com/marujofln/pipecat-freeswitch)
+does), set `EARSHOT_COMPAT_PLAYBACK=file`. `STREAM_EXTRA_HEADERS` (the `Authorization` header) and
+`STREAM_HEART_BEAT` are honoured. Details in [docs/API.md](docs/API.md#compatibility). The package's
+own test bot runs against the module in `test/live/pipecat_freeswitch.sh`.
+
+**Pipecat on FreeSWITCH, two ways:**
+
+| | `proto=pipecat` | pipecat-freeswitch + `EARSHOT_COMPAT_PLAYBACK=file` |
+|---|---|---|
+| Pipecat side | the built-in `ProtobufFrameSerializer` | the `pipecat-freeswitch` package, unchanged |
+| Who plays the bot's audio | the module, in the call's media path | the package, one `playback` per block over the event socket |
+| Event-socket connection per call | none | one |
+| Temporary files | none | one per block of audio |
+| Barge-in | the interruption frame empties the module's buffer | `uuid_break all` from the package |
+| Caller audio while the bot speaks | all of it reaches the pipeline | part is lost at each `playback` start: use the package's `lookahead()` (measured: about 80% arrives with it, about a quarter without) |
+| Reconnect to the bot | yes, by default | no: each connection is a new call to the package |
+| Hang-up at the end, DTMF into the pipeline | your application (the control channel has `hangup`; digits arrive as `{"type":"dtmf"}` text) | done by the package |
 
 ## 13. Multi-stream fan-out  ✓
 
@@ -321,7 +366,8 @@ start wss://agent.example/… ready=connect greeting=/opt/prompts/welcome.wav
 
 ## Command & option reference
 
-**Options (`start …`)**: `id=<name>` · `dir=in|out|both` · `codec=l16|pcmu|pcma` · `rate=8000|16000|24000`
+**Options (`start …`)**: `id=<name>` · `dir=in|out|both` · `codec=l16|pcmu|pcma|opus` · `rate=8000|16000|24000`
+· `opus_bitrate=<bits/s>` · `opus_frame=20|40|60`
 · `proto=native|twilio|openai|deepgram|vapi|elevenlabs|gemini|pipecat|assemblyai|cartesia`
 · `ready=firstframe|connect|manual` · `vad=on` · `vad_barge=on` · `vad_notify=on`
 · `vad_mode=-1..3` · `vad_voice_ms=<n>` · `vad_silence_ms=<n>` · `dtmf=on` · `mask=on` · `commands=true`
@@ -332,10 +378,10 @@ start wss://agent.example/… ready=connect greeting=/opt/prompts/welcome.wav
 `start` · `stop` · `pause` · `resume` · `flush` · `send <text>` · `mask on|off` · `status` · `metrics`
 
 **Channel variables**: `EARSHOT_SESSION_CONFIG` (openai/deepgram/gemini/elevenlabs) · `EARSHOT_AUTH`
-· `EARSHOT_KEEP_CREDENTIAL_VARS` · `EARSHOT_META` · `EARSHOT_GREETING` · `EARSHOT_NO_RECONNECT` · `EARSHOT_TLS_NO_HOSTNAME_CHECK`
+· `EARSHOT_KEEP_CREDENTIAL_VARS` · `EARSHOT_COMPAT_OPTIONS` · `EARSHOT_META` · `EARSHOT_GREETING` · `EARSHOT_NO_RECONNECT` · `EARSHOT_TLS_NO_HOSTNAME_CHECK`
 · (set by earshot) `earshot_ready` · `earshot_talking` · `earshot_masking`
 
-**Events**: `earshot::connected` · `earshot::ready` · `earshot::metrics` · `earshot::command` · `earshot::dtmf`
-· `earshot::speech_started` · `earshot::speech_stopped` · `earshot::transcript`
+**Events**: `earshot::connected` · `earshot::reconnected` · `earshot::ready` · `earshot::metrics` · `earshot::command` · `earshot::dtmf`
+· `earshot::speech_started` · `earshot::speech_stopped` · `earshot::turn` · `earshot::transcript`
 
 See [ROADMAP.md](ROADMAP.md) for what's next.

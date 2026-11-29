@@ -1,0 +1,91 @@
+<include>
+  <context name="mrf">
+    <!-- The called side of a test call: answer and wait. The test drives it over the event socket.
+         send_silence_when_idle makes the parked leg send audio frames, as a leg in a real
+         call does; the agent's audio replaces those frames. -->
+    <extension name="park">
+      <condition field="destination_number" expression="^park$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- Where an agent's `transfer` command is expected to land. -->
+    <extension name="landed">
+      <condition field="destination_number" expression="^landed$">
+        <action application="set" data="earshot_test_landed=true"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- The stream started from the dialplan (the app), not the API. -->
+    <extension name="app">
+      <condition field="destination_number" expression="^app$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="earshot" data="start ws://127.0.0.1:9100/app commands=true"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- An agent that cannot be reached: give up after two attempts, then fall back. -->
+    <extension name="fallback">
+      <condition field="destination_number" expression="^fallback$">
+        <action application="answer"/>
+        <action application="earshot" data="start ws://127.0.0.1:9199/nobody reconnect_max=2"/>
+        <action application="sleep" data="6000"/>
+        <action application="set" data="earshot_test_fallback=${earshot_failed}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- A dialplan written for the community mod_audio_stream, plus the one variable that
+         makes this module behave like it: each block of bot audio is written to a file and
+         announced (mod_audio_stream::play), and whoever listens plays the file. -->
+    <extension name="compat_files">
+      <condition field="destination_number" expression="^compatfiles$">
+        <action application="answer"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer rig-token","X-Other":"dropped"}'/>
+        <action application="set" data="STREAM_HEART_BEAT=5"/>
+        <action application="set" data="EARSHOT_COMPAT_PLAYBACK=file"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:9100/compat-files mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- The same dialplan without the variable: the module plays the audio itself. -->
+    <extension name="compat_module">
+      <condition field="destination_number" expression="^compatmodule$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:9100/compat-module mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- For test/live/pipecat_freeswitch.sh only: the dialplan of the pipecat-freeswitch
+         package's own bench (its bot listens on 8766 and wants this token), plus the one
+         variable. `pcfsmodule` leaves the variable out, to show what the package then does. -->
+    <extension name="pcfs">
+      <condition field="destination_number" expression="^pcfs$">
+        <action application="answer"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer bench-token"}'/>
+        <action application="set" data="STREAM_HEART_BEAT=15"/>
+        <action application="set" data="EARSHOT_COMPAT_PLAYBACK=file"/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:8766/ws mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+    <extension name="pcfs_module">
+      <condition field="destination_number" expression="^pcfsmodule$">
+        <action application="answer"/>
+        <action application="set" data="send_silence_when_idle=-1"/>
+        <action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer bench-token"}'/>
+        <action application="set" data="stream_result=${uuid_audio_stream(${uuid} start ws://127.0.0.1:8766/ws mono 8k ${uuid})}"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+  </context>
+</include>

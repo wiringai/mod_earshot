@@ -83,6 +83,10 @@ typedef struct {
      * (e.g. {"control":{"command":"pickCall"}}), handed up so the module can surface
      * it as the mod_audio_stream::json event that existing controllers consume. */
     void (*on_json)(void *user, const char *text);
+    /* mod_audio_stream dialect, file playback mode: one block of agent audio was written to
+     * a file instead of being played. `json` is the body of the mod_audio_stream::play event
+     * the community module raises for it ({"audioDataType":..,"sampleRate":..,"file":..}). */
+    void (*on_play_file)(void *user, const char *json);
     /* STT transcript (assemblyai): recognized text; is_final marks an end-of-turn result. May be NULL. */
     void (*on_transcript)(void *user, const char *text, int is_final);
 } es_proto_sink_t;
@@ -104,12 +108,32 @@ void            es_proto_destroy(es_proto_ctx_t *p);
  * (e.g. ElevenLabs ping->pong). Call once after es_ws_create, before es_ws_start. */
 void            es_proto_set_ws(es_proto_ctx_t *p, es_ws_t *ws);
 
+/* codec=opus (native only): the encoder's bitrate in bits per second (0 or less keeps
+ * libopus' own choice for the rate) and the audio per packet in ms (20, 40 or 60; 0 = 20).
+ * Call before any audio is sent. */
+void            es_proto_set_opus(es_proto_ctx_t *p, int bps, int frame_ms);
+
 /* Borrowed allowlist (must outlive the ctx) of variable names the `setvar` command may set;
  * NULL or empty means no variable is settable (fail closed). */
 void            es_proto_set_setvar_allow(es_proto_ctx_t *p, const char *csv);
+/* Borrowed operator allowlists (must outlive the ctx; NULL = none) for the arguments an agent
+ * supplies on the control channel: extra transfer dialplans (`dialplans=`), directories an
+ * absolute record path may lie under (`record_dir=`), and stream schemes play and record may
+ * use beyond the harmless built-ins (`media_schemes=`). See es_cmdguard.h. */
+void            es_proto_set_cmd_policy(es_proto_ctx_t *p, const char *dialplans_csv,
+                                        const char *record_dirs_csv, const char *media_schemes_csv);
+/* mod_audio_stream dialect: write each `streamAudio` block to a file under `dir` and report
+ * it (sink->on_play_file) instead of playing it, as the community mod_audio_stream does.
+ * The files are removed when the ctx is destroyed. `dir` is borrowed; NULL = play in the module. */
+void            es_proto_set_file_playback(es_proto_ctx_t *p, const char *dir);
+/* Directory a relative `record` path is written under (borrowed; must outlive the ctx). */
+void            es_proto_set_record_base(es_proto_ctx_t *p, const char *dir);
 
 /* Lifecycle preamble/postamble (Twilio connected+start / stop; no-op for native). */
 void es_proto_send_start(es_proto_ctx_t *p, es_ws_t *ws);
+/* Call once per frame of caller audio, sent (audio_sent=1) or withheld by pause or a masking
+ * window (0), with a monotonic clock in ms: lets an adapter keep an idle session alive. */
+void es_proto_tick(es_proto_ctx_t *p, es_ws_t *ws, long now_ms, int audio_sent);
 void es_proto_send_stop (es_proto_ctx_t *p, es_ws_t *ws);
 
 /* Outbound caller audio (L16) -> wire (native binary / Twilio media JSON). */

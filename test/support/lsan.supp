@@ -1,0 +1,6 @@
+# libwebsockets 4.x with more than one context in a process (the transport makes one per
+# core): destroying the contexts frees the client TLS context of the last one created and
+# leaves the others' behind (about 10 KB each, once, at shutdown; reproduced with nothing
+# but es_ws_global_init() followed by es_ws_global_shutdown()). It is the library's, it
+# happens once per module unload, and without this line it hides every other leak report.
+leak:SSL_CTX_new_ex

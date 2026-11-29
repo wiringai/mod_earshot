@@ -68,6 +68,10 @@ A thin, reliable FreeSWITCH-side tap — not an agent framework, STT/TTS engine,
 IVR engine. It feeds pipecat / LiveKit / your own agent; it doesn't replace them. Staying sharp is the
 point.
 
+It is also not the only way to put an agent on a phone call. OpenAI and Pipecat now take SIP calls
+directly, with no media server. Earshot is for a call that a FreeSWITCH already owns:
+[when to use Earshot, and when not to](docs/WHEN-TO-USE.md).
+
 ## Positioning in one line
 
 > The self-hosted answer to Twilio ConversationRelay's feature set — matched, then extended with the
