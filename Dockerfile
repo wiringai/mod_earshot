@@ -51,6 +51,7 @@ RUN set -eux; \
     { echo "debian=$VERSION_ID ($VERSION_CODENAME)"; \
       echo "freeswitch=$(dpkg-query -W -f='${Version}' libfreeswitch-dev 2>/dev/null || echo none)"; \
       echo "libwebsockets=$(dpkg-query -W -f='${Version}' libwebsockets-dev)"; \
+      echo "libopus=$(dpkg-query -W -f='${Version}' libopus-dev)"; \
       echo "gcc=$(gcc -dumpfullversion)"; } > /out/BUILD_INFO; \
     cat /out/BUILD_INFO; \
     if [ -f build/mod_earshot.so ]; then \

@@ -44,11 +44,11 @@ already speaks. Nothing changes in the agent, and nothing between the caller and
 Starting from nothing, with no FreeSWITCH? Several agent stacks now take SIP calls directly, and one
 of them may suit you better: **[when to use Earshot, and when not to](docs/WHEN-TO-USE.md)**.
 
-**Install a release** (Debian 12, FreeSWITCH 1.10 or 1.11; other systems build from source below):
+**Install a release** (Debian 12 or 13 with FreeSWITCH 1.11; other systems build from source below):
 
 ```bash
-# pick the file for your FreeSWITCH from https://github.com/wiringai/mod_earshot/releases/latest
-sudo dpkg -i mod-earshot_*_fs1.11_debian12_amd64.deb
+# pick the file for your Debian release from https://github.com/wiringai/mod_earshot/releases/latest
+sudo apt install ./mod-earshot_*_debian12_amd64.deb     # brings in libwebsockets and libopus
 fs_cli -x "load mod_earshot"
 ```
 
