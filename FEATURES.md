@@ -221,7 +221,7 @@ caller→agent audio froze completely (0 frames) while masked, then resumed.
   (labels: adapter and error reason only). See [docs/API.md](docs/API.md#prometheus-exporter).
 - **Latency KPIs** — the numbers voice teams optimize, in the same metrics: `first-audio-ms`
   (stream start → agent's first audio), `response-ms` / `response-ms-max` (the caller's last sound →
-  the agent's first audible audio played, per turn — uses the VAD) + `turns`, and `ws-rtt-ms` (a
+  the agent's first speech played, per turn; a background sound the agent mixes in is not speech — uses the VAD) + `turns`, and `ws-rtt-ms` (a
   WebSocket ping/pong every 5 s).
 - **The caller's wait, turn by turn** — an `earshot::turn` event per answered turn, where in the
   stream the longest wait was (`response-max-at-ms`), stops with the agent still talking

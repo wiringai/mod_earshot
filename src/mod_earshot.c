@@ -1201,10 +1201,10 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
                 st->play_out += got;
             }
             /* the caller's wait is measured here, where the agent's audio enters the call:
-             * received but not yet played, or silence, is not an answer */
+             * received but not yet played, silence, or a background sound is not an answer */
             if (st->vad)
-                turn_done = es_turn_agent_frame(&st->turn, (int64_t) now,
-                                                got && es_turn_audible((const int16_t *) frame->data, got / 2), &turn);
+                turn_done = es_turn_agent_pcm(&st->turn, (int64_t) now, got ? (const int16_t *) frame->data : NULL,
+                                              got / 2, frame->rate ? (int) frame->rate : st->chan_rate, &turn);
             due = es_marks_due_locked(st, need);
             switch_mutex_unlock(st->play_mutex);
             if (got == need) {
