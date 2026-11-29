@@ -5,6 +5,8 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-11-29
+
 ### Added
 - **The caller's wait, turn by turn.** A new `earshot::turn` event for each turn the agent
   answers (`response-ms`, `speech-ms`, `at-ms`), and in the metrics: `response-max-at-ms`
