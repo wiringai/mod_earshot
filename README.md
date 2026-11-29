@@ -20,6 +20,7 @@
 <p align="center">
   <a href="FEATURES.md"><b>Features</b></a> &nbsp;·&nbsp;
   <a href="WHY.md">Why</a> &nbsp;·&nbsp;
+  <a href="docs/WHEN-TO-USE.md">When to use it</a> &nbsp;·&nbsp;
   <a href="QUICKSTART.md">Quickstart</a> &nbsp;·&nbsp;
   <a href="docs/API.md">API</a> &nbsp;·&nbsp;
   <a href="docs/ARCHITECTURE.md">Architecture</a> &nbsp;·&nbsp;
@@ -39,6 +40,9 @@
 FreeSWITCH keeps the call: routing, transfers, recording, conferencing. Earshot adds one thing to
 it, a two-way audio stream between that call and an AI agent, in whichever protocol the agent
 already speaks. Nothing changes in the agent, and nothing between the caller and FreeSWITCH.
+
+Starting from nothing, with no FreeSWITCH? Several agent stacks now take SIP calls directly, and one
+of them may suit you better: **[when to use Earshot, and when not to](docs/WHEN-TO-USE.md)**.
 
 **Install a release** (Debian 12, FreeSWITCH 1.10 or 1.11; other systems build from source below):
 

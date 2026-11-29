@@ -6,6 +6,8 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 ## [Unreleased]
 
 ### Added
+- **docs/WHEN-TO-USE.md**: when Earshot is the right choice and when it is not, now that
+  OpenAI and Pipecat (1.17) take SIP calls directly.
 - **A Prometheus exporter**, `tools/earshot_exporter.py`: one standard-library file that
   listens to the module's events on the event socket and serves them as `/metrics`
   (streams open and closed, connection errors, audio both ways, drops, time to first audio,
