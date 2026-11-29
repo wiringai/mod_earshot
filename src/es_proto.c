@@ -985,6 +985,8 @@ void es_proto_on_binary(es_proto_ctx_t *p, const void *data, size_t len, const e
     if (!sink->on_audio) return;
     if (p->kind == ES_PROTO_TWILIO || p->kind == ES_PROTO_OPENAI ||
         p->kind == ES_PROTO_ELEVENLABS) return;  /* audio is text-framed */
+    /* A transcriber has nothing to play: whatever binary it sends is not put into the call. */
+    if (p->kind == ES_PROTO_ASSEMBLYAI || p->kind == ES_PROTO_CARTESIA) return;
     if (p->kind == ES_PROTO_PIPECAT) { es_pipecat_on_binary(p, (const uint8_t *) data, len, sink); return; }
     /* native + deepgram + vapi: raw codec-coded audio, any length */
     es_decode_chunked(p, p->codec, (const uint8_t *) data, len, sink);

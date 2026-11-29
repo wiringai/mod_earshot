@@ -21,9 +21,11 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import wave
 
@@ -36,6 +38,7 @@ AGENT_PORT = 9100      # the agent
 BLACKHOLE_PORT = 9101  # accepts the TCP connection, never answers the handshake
 MUTE_PORT = 9102       # completes the handshake, then never sends or answers anything
 DEAD_PORT = 9199       # nothing listens here
+ASAN = os.environ.get("RIG_ASAN") == "1"   # run.sh --asan: memory figures are then not judged
 CALLER_HZ = 300
 AGENT_HZ = 440
 
@@ -1155,6 +1158,262 @@ async def s_compat(rig):
     await rig.settle()
 
 
+HOSTILE_SEEDS = [
+    '{"type":"streamAudio","data":{"audioDataType":"raw","sampleRate":8000,"audioData":"%B"}}',
+    '{"type":"streamAudio","data":{"audioDataType":"wav","sampleRate":48000,"audioData":"%B"}}',
+    '{"type":"playAudio","data":{"audio":"%B","codec":"pcmu"}}',
+    '{"event":"media","streamSid":"MZ1","media":{"payload":"%B"}}',
+    '{"event":"mark","mark":{"name":"m"}}', '{"event":"clear"}', '{"control":{"command":"clear"}}',
+    '{"type":"response.output_audio.delta","delta":"%B"}', '{"type":"input_audio_buffer.speech_started"}',
+    '{"type":"UserStartedSpeaking"}', '{"type":"speech-update","role":"user","status":"started"}',
+    '{"type":"Turn","transcript":"hello","end_of_turn":true}', '{"type":"transcript","text":"hi","is_final":true}',
+    '{"type":"audio","audio_event":{"audio_base_64":"%B","event_id":1}}',
+    '{"type":"conversation_initiation_metadata","conversation_initiation_metadata_event":'
+    '{"agent_output_audio_format":"pcm_16000","user_input_audio_format":"ulaw_8000"}}',
+    '{"type":"ping","ping_event":{"event_id":7}}',
+    '{"setupComplete":{}}', '{"serverContent":{"interrupted":true}}',
+    '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%B"}}]}}}',
+    '{"type":"command","action":"nonsense","id":"x"}', '{"type":"command","action":"transfer","id":"x"}',
+]
+HOSTILE_EXTREMES = ["0", "-1", "2147483648", "99999999999999999999", "1e308", "null", "true", "{}", "[]", '""', "NaN"]
+
+
+def hostile_messages(rnd, count=400):
+    """Damaged versions of what the vendors send, and plain noise: text and binary."""
+    out = []
+    for _ in range(count):
+        if rnd.random() < 0.3:
+            out.append(rnd.randbytes(rnd.choice((0, 1, 3, 159, 161, 320, 700, 4000, 9000))))
+            continue
+        b64 = base64.b64encode(rnd.randbytes(rnd.choice((0, 1, 2, 160, 321, 3000)))).decode()
+        msg = rnd.choice(HOSTILE_SEEDS).replace("%B", b64)
+        for _ in range(rnd.randrange(4)):
+            if not msg:
+                break
+            how, at = rnd.randrange(6), rnd.randrange(len(msg))
+            if how == 0:
+                msg = msg[:at]
+            elif how == 1:
+                msg = msg[:at] + chr(rnd.randrange(1, 127)) + msg[at + 1:]
+            elif how == 2:
+                msg = msg[:at] + msg[at:at + 200] + msg[at:]
+            elif how == 3:
+                msg = re.sub(r"\d+", lambda _m: rnd.choice(HOSTILE_EXTREMES), msg, count=1)
+            elif how == 4:
+                msg = msg[:at] + "".join(chr(rnd.randrange(1, 0x2fff)) for _ in range(rnd.randrange(1, 20))) + msg[at:]
+            else:
+                msg = msg.replace('"', "", 1) if rnd.random() < 0.5 else msg.replace("}", "", 1)
+        out.append(msg)
+    return out
+
+
+async def s_hostile(rig):
+    """A hostile or broken agent: damaged messages, noise, floods and oversized frames, into every adapter."""
+    esl, agent = rig.esl, rig.agent
+    big = [
+        ("a 1 MB text message that is not JSON", "A" * (1 << 20)),
+        ("a 1 MB message of JSON nested 100,000 deep", '{"a":' * 100000),
+        ("a 1 MB message of arrays nested deep", "[" * (1 << 20)),
+        ("a 5 MB text message (over the 4 MB limit)", '{"type":"streamAudio","data":{"audioData":"' + "A" * (5 << 20) + '"}}'),
+        ("a 5 MB binary message (over the limit)", b"\x55" * (5 << 20)),
+        ("3 MB of audio in one message (about three minutes)", '{"type":"streamAudio","data":{"audioDataType":"raw","sampleRate":8000,'
+         '"audioData":"' + base64.b64encode(b"\x10\x20" * (1 << 20)).decode() + '"}}'),
+        ("sample rates of 0, -1 and 4 billion", [
+            '{"type":"streamAudio","data":{"audioDataType":"raw","sampleRate":%s,"audioData":"AAAAAAAA"}}' % r
+            for r in ("0", "-1", "4000000000", "1e99", '"x"', "null", "7")]),
+        ("20,000 two-byte binary frames at once", [b"\x00\x01"] * 20000),
+        ("5,000 commands at once, none of them allowed", ['{"type":"command","action":"hangup","id":"h%d"}' % i for i in range(5000)]),
+        ("ten minutes of audio sent in a burst", [bytes(160) * 50] * 600),
+    ]
+    protos = ["native", "twilio", "openai", "deepgram", "elevenlabs", "gemini", "pipecat", "vapi", "assemblyai", "cartesia"]
+    sent_total = 0
+
+    async def attack(conn):
+        nonlocal sent_total
+        rnd = random.Random(conn.path)
+        await asyncio.sleep(0.4)
+        try:
+            for msg in hostile_messages(rnd):
+                await conn.ws.send(msg)
+                sent_total += 1
+            for _, payload in big:
+                for one in (payload if isinstance(payload, list) else [payload]):
+                    await conn.ws.send(one)
+                    sent_total += 1
+        except websockets.ConnectionClosed:
+            pass
+        except Exception as e:      # noqa: BLE001  a bug in this test must not pass for a survived attack
+            conn.attack_error = f"{type(e).__name__}: {e}"
+        conn.attack_done = time.monotonic()
+
+    a, b, rec = await rig.call(record=True)
+    rss = [rig.rss_kb()]
+    # Twice over: the first round also grows the allocator to its working size (a 4 MB receive
+    # buffer per connection, minutes of queued audio); a leak shows as growth in the second.
+    for rnd_no in (1, 2):
+        for proto in protos:
+            path = f"/hostile-{rnd_no}-{proto}"
+            agent.on(path, attack)
+            r = await esl.api(f"earshot {b} start {url(path)} proto={proto}")
+            conn = await agent.wait_conn(path)
+            if not rig.check(f"[{proto}, round {rnd_no}] the stream starts and the agent connects", r.startswith("+OK") and conn is not None, r):
+                await esl.api(f"earshot {b} stop")
+                continue
+            for _ in range(300):
+                if getattr(conn, "attack_done", None) or conn.closed.is_set():
+                    break
+                await asyncio.sleep(0.1)
+            rig.check(f"[{proto}, round {rnd_no}] the whole attack was sent", getattr(conn, "attack_done", None) and not getattr(conn, "attack_error", None),
+                      getattr(conn, "attack_error", "not finished in 30 s"))
+            await asyncio.sleep(0.5)
+            # Whatever it did with all that, the stream must still be a working stream: connected
+            # (again, if it chose to drop the agent), answering its API, and sending the caller's audio.
+            last = [c for c in agent.conns if c.path == path][-1]
+            before = last.frames + len(last.texts)
+            await asyncio.sleep(1.0)
+            flowing = last.frames + len(last.texts) - before
+            st = await esl.api(f"earshot {b} status")
+            up = '"ws_connected":1' in st
+            rig.check(f"[{proto}, round {rnd_no}] FreeSWITCH and the call survive it",
+                      rig.fs_pid() == rig.pid and "true" in await esl.api(f"uuid_exists {b}"))
+            rig.check(f"[{proto}, round {rnd_no}] the stream is still connected and still sends the caller's audio",
+                      up and flowing >= (8 if proto in ('assemblyai', 'cartesia') else 30), f"connected={up}, {flowing} messages in 1 s, {st.strip()[:120]}")
+            r = await esl.api(f"earshot {b} stop")
+            rig.check(f"[{proto}, round {rnd_no}] and it stops cleanly", r.startswith("+OK") and await last.wait_closed(3), r)
+            await asyncio.sleep(0.2)
+        rss.append(rig.rss_kb())
+
+    # After all of that, an ordinary agent on the same call is heard as usual.
+    agent.on("/hostile-after", lambda c: speak(c, 2000))
+    await esl.api(f"uuid_record {a} stop {rec}")
+    rec2 = rec.replace(".wav", "-after.wav")
+    await esl.api(f"uuid_record {a} start {rec2}")
+    await esl.api(f"earshot {b} start {url('/hostile-after')}")
+    await asyncio.sleep(3.0)
+    await esl.api(f"uuid_record {a} stop {rec2}")
+    ms = heard_agent(rec2)
+    rig.check("afterwards an ordinary agent on the same call is heard in full", 1700 <= ms <= 2300, f"{ms} ms")
+    await asyncio.sleep(1.0)
+    first, second = (rss[1] - rss[0]) // 1024, (rss[2] - rss[1]) // 1024
+    rig.check("FreeSWITCH's memory does not keep growing (the second round of the same attack)", ASAN or second < 40, f"+{second} MB")
+    rig.note(f"{sent_total} hostile messages over {len(protos)} adapters, twice; resident memory "
+             f"{first:+d} MB in the first round, {second:+d} MB in the second")
+    await rig.hangup(a, b)
+    await rig.settle()
+
+
+
+EXPORTER_PORT = 9755
+
+
+async def s_exporter(rig):
+    """The Prometheus exporter (tools/earshot_exporter.py): what it serves matches what the calls did."""
+    esl, agent = rig.esl, rig.agent
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "/src/tools/earshot_exporter.py", "--listen", f"127.0.0.1:{EXPORTER_PORT}", "--quiet",
+        env={**os.environ, "EARSHOT_ESL_PASSWORD": FS_PASSWORD})
+
+    async def scrape():
+        def get():
+            with urllib.request.urlopen(f"http://127.0.0.1:{EXPORTER_PORT}/metrics", timeout=3) as r:
+                return r.read().decode()
+        text = await asyncio.get_running_loop().run_in_executor(None, get)
+        vals = {}
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                k, _, v = line.rpartition(" ")
+                vals[k] = float(v)
+        return text, vals
+
+    try:
+        text, v = "", {}
+        for _ in range(50):
+            try:
+                text, v = await scrape()
+                if v.get("earshot_exporter_connected") == 1:
+                    break
+            except OSError:
+                pass
+            await asyncio.sleep(0.2)
+        if not rig.check("the exporter starts, connects to the event socket and serves /metrics",
+                         v.get("earshot_exporter_connected") == 1):
+            return
+        bad = [l for l in text.splitlines() if l and not l.startswith("#")
+               and not re.fullmatch(r'[a-z_]+(\{[a-z_]+="[^"]*"(,[a-z_]+="[^"]*")*\})? -?[0-9.e+-]+', l)]
+        types = [l.split()[2] for l in text.splitlines() if l.startswith("# TYPE")]
+        rig.check("the page is valid Prometheus text, each metric declared once", not bad and len(types) == len(set(types)),
+                  str(bad[:2]))
+        rig.check("every series exists at zero before the first call (so a rate() is never empty)",
+                  v.get('earshot_streams_closed_total{proto="native"}') == 0
+                  and v.get('earshot_first_audio_seconds_count{proto="twilio"}') == 0
+                  and v.get('earshot_connection_errors_total{proto="native",reason="gave_up"}') == 0)
+        rig.note(f"{len(v)} series")
+
+        # 1. a native stream reporting every second: the counters move while it is up
+        agent.on("/exp-native", lambda c: speak(c, 2000))
+        a, b, _ = await rig.call()
+        await esl.api(f"earshot {b} start {url('/exp-native')} metrics=1")
+        await asyncio.sleep(3.2)
+        _, v = await scrape()
+        rig.check("[native] while the call is up: one open stream, one connection, caller audio counted",
+                  v['earshot_streams_open{proto="native"}'] == 1 and v['earshot_connections_total{proto="native"}'] == 1
+                  and v['earshot_caller_audio_frames_total{proto="native"}'] >= 80,
+                  str({k: x for k, x in v.items() if 'native' in k and x and 'bucket' not in k})[:300])
+        own = json.loads(await esl.api(f"earshot {b} metrics"))
+        await esl.api(f"earshot {b} stop")
+        await asyncio.sleep(0.6)
+        _, v = await scrape()
+        sent = v['earshot_caller_audio_frames_total{proto="native"}']
+        rig.check("[native] after it closes: no open stream, one closed, one duration and one first-audio sample",
+                  v['earshot_streams_open{proto="native"}'] == 0 and v['earshot_streams_closed_total{proto="native"}'] == 1
+                  and v['earshot_stream_duration_seconds_count{proto="native"}'] == 1
+                  and v['earshot_first_audio_seconds_count{proto="native"}'] == 1,
+                  str({k: x for k, x in v.items() if 'native' in k and 'bucket' not in k and ('open' in k or 'closed' in k or '_count' in k)}))
+        rig.note(f"the module's own figures: {own}")
+        rig.check("[native] the frame counter is the module's own figure for the stream",
+                  own["tx_frames"] <= sent <= own["tx_frames"] + 10, f"exporter {sent}, module {own['tx_frames']}")
+        rig.check("[native] the agent's audio is counted too",
+                  v['earshot_agent_audio_bytes_total{proto="native"}'] >= 15000, str(v['earshot_agent_audio_bytes_total{proto="native"}']))
+        dur = v['earshot_stream_duration_seconds_sum{proto="native"}']
+        rig.check("[native] the duration is the stream's (about 3.5 s)", 3.0 <= dur <= 4.5, f"{dur}")
+        await rig.hangup(a, b)
+
+        # 2. a Twilio stream with no metrics option: counted when it closes
+        a, b, _ = await rig.call()
+        await esl.api(f"earshot {b} start {url('/exp-twilio')} proto=twilio")
+        await asyncio.sleep(1.5)
+        await rig.hangup(b)
+        await asyncio.sleep(0.6)
+        _, v = await scrape()
+        rig.check("[twilio] a stream ended by hangup, with no metrics option, is counted when it closes",
+                  v['earshot_streams_closed_total{proto="twilio"}'] == 1
+                  and v['earshot_caller_audio_frames_total{proto="twilio"}'] >= 40
+                  and v['earshot_streams_open{proto="twilio"}'] == 0,
+                  str({k: x for k, x in v.items() if 'twilio' in k and x and 'bucket' not in k})[:300])
+        await rig.hangup(a)
+
+        # 3. an agent that is not there
+        a, b, _ = await rig.call()
+        await esl.api(f"earshot {b} start ws://127.0.0.1:{DEAD_PORT}/nobody reconnect_max=2")
+        await asyncio.sleep(5.0)
+        _, v = await scrape()
+        rig.check("[unreachable] failed attempts and the giving up are counted as errors, and no connection",
+                  v['earshot_connection_errors_total{proto="native",reason="other"}'] >= 2
+                  and v['earshot_connection_errors_total{proto="native",reason="gave_up"}'] == 1
+                  and v['earshot_connections_total{proto="native"}'] == 1,
+                  str({k: x for k, x in v.items() if 'error' in k and x}))
+        await rig.hangup(a, b)
+        await asyncio.sleep(0.5)
+        _, v = await scrape()
+        rig.check("nothing is left open once every call has ended",
+                  sum(x for k, x in v.items() if k.startswith("earshot_streams_open")) == 0)
+    finally:
+        proc.terminate()
+        await proc.wait()
+    await rig.settle()
+
+
+
 async def s_app(rig):
     """The stream started from the dialplan application instead of the API."""
     esl, agent = rig.esl, rig.agent
@@ -1260,8 +1519,10 @@ async def s_churn(rig, calls=150, at_once=10):
     before = (rss1 - rss0) / calls
     streamed = (rss2 - rss1) / calls
     after = (rss3 - rss2) / calls
+    # Not judged under AddressSanitizer: it keeps freed memory back on purpose, so resident
+    # memory there says nothing about the module (its own report is the leak check).
     rig.check("calls with a stream leave no more memory behind than calls without one",
-              streamed + after <= 2 * max(before, 0) + 10,
+              ASAN or streamed + after <= 2 * max(before, 0) + 10,
               f"per call: {before:+.1f} kB plain, then {streamed:+.1f} streamed, then {after:+.1f} plain")
     rig.note(f"resident memory per call: {before:+.1f} kB without a stream, {streamed:+.1f} with, "
              f"{after:+.1f} without again; threads {thr0} -> {thr2}")
@@ -1293,7 +1554,7 @@ async def s_unload(rig):
 SCENARIOS = [
     ("basic", s_basic), ("hangup", s_hangup), ("stop_mid_playback", s_stop_mid_playback),
     ("commands", s_commands), ("unreachable", s_unreachable), ("reconnect", s_reconnect),
-    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("compat", s_compat), ("app", s_app), ("pause_fanout", s_pause_fanout),
+    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("compat", s_compat), ("hostile", s_hostile), ("exporter", s_exporter), ("app", s_app), ("pause_fanout", s_pause_fanout),
     ("verb_race", s_verb_race), ("agent_race", s_agent_race), ("churn", s_churn), ("unload", s_unload),
 ]
 

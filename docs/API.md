@@ -84,17 +84,62 @@ Off by default; unknown/disabled → `{"ok":false,"error":…}`.
 
 | Event | Key headers | Fires when |
 |---|---|---|
-| `earshot::connected` | `url` | the agent's WebSocket handshake completes for the first time |
-| `earshot::reconnected` | `url` | a later connection completes, after the first was lost |
-| `earshot::error` | `reason` | a connection attempt failed (`connect timeout`, the library's reason), or `gave_up` once reconnecting stops (`reconnect_max=` / `reconnect_deadline=`; also sets `earshot_failed=true`) |
+| `earshot::connected` | `url`, `stream-id`, `proto` | the agent's WebSocket handshake completes for the first time |
+| `earshot::reconnected` | `url`, `stream-id`, `proto` | a later connection completes, after the first was lost |
+| `earshot::disconnected` | `reason`, `stream-id`, `proto` | a connection ended (closed by either side) |
+| `earshot::error` | `reason`, `stream-id`, `proto` | a connection attempt failed (`connect timeout`, the library's reason), or `gave_up` once reconnecting stops (`reconnect_max=` / `reconnect_deadline=`; also sets `earshot_failed=true`) |
 | `earshot::ready` | `corr` | playback gate opens (also sets `earshot_ready=true`) |
 | `earshot::speech_started` / `earshot::speech_stopped` | `corr` | VAD turn boundaries (sets `earshot_talking`) |
 | `earshot::dtmf` | `digit` or `masked` | caller DTMF (`masked=true`, digit redacted, during a mask window) |
 | `earshot::transcript` | `text`, `final`, `corr`, `stream-id` | STT result (`proto=assemblyai`); `final=true` is an end-of-turn result, `false` a partial |
 | `earshot::command` | `action`, `api`, `ok`, `result` | a control-channel command ran |
-| `earshot::metrics` | counters + latency KPIs (`first-audio-ms`, `ws-rtt-ms`, …) | periodic / on-close / on-demand |
+| `earshot::metrics` | counters + latency KPIs (`first-audio-ms`, `ws-rtt-ms`, …), `stream-id`, `proto`, `final` | periodic / on-close / on-demand. The counters are the stream's running totals; `final=true` marks the one sent as the stream closes, which every stream sends. `first-audio-ms` is 0 until the agent has sent audio, and at least 1 after |
 
 All subclasses are reserved, so ESL subscribers receive them: `event plain CUSTOM earshot::metrics`.
+
+## Prometheus exporter
+
+`tools/earshot_exporter.py` turns those events into a `/metrics` page. It is one file, standard
+library only, and it only listens: it sends FreeSWITCH no command, so it cannot slow a call, and
+calls do not depend on it.
+
+```bash
+EARSHOT_ESL_PASSWORD=... tools/earshot_exporter.py --listen 127.0.0.1:9755
+# or: --esl-password-file /etc/earshot/esl-password   --esl-host 127.0.0.1 --esl-port 8021
+```
+
+Every stream is counted when it closes, with no option set. Add `metrics=<seconds>` to a stream's
+start options and its counters also move while the call is up.
+
+| Metric | What it is |
+|---|---|
+| `earshot_streams_open` | streams with an agent connection made and not yet closed |
+| `earshot_connections_total`, `earshot_reconnections_total`, `earshot_disconnections_total` | agent connections made, re-made, ended |
+| `earshot_connection_errors_total{reason}` | failed attempts (`connect_timeout`, `other`) and streams that gave up (`gave_up`) |
+| `earshot_streams_closed_total` | streams that ended |
+| `earshot_caller_audio_frames_total`, `…_bytes_total` | caller audio sent to agents |
+| `earshot_agent_audio_frames_total`, `…_bytes_total` | audio received from agents |
+| `earshot_playback_dropped_total` | agent audio dropped because the playback buffer was full |
+| `earshot_send_queue_dropped_total` | messages to agents dropped because the agent or the network was too slow |
+| `earshot_barge_ins_total`, `earshot_turns_total`, `earshot_commands_total`, `earshot_dtmf_total`, `earshot_stream_reconnects_total` | what the names say |
+| `earshot_first_audio_seconds` (histogram) | stream start to the agent's first audio |
+| `earshot_response_seconds_max` (histogram) | the slowest agent response of each stream (needs `vad=on`) |
+| `earshot_stream_duration_seconds`, `earshot_agent_rtt_seconds` (histograms) | stream length; WebSocket ping round trip to the agent |
+| `earshot_exporter_connected` | 1 while the exporter is connected to FreeSWITCH |
+
+The only labels are `proto` (the adapter) and `reason`. No call, caller, URL or customer becomes a
+label, so the page is the same size whatever the traffic (about 700 series, all present at zero
+from the start, so a `rate()` is never empty).
+
+```yaml
+# the three alerts worth having first
+- alert: EarshotAgentSlowToSpeak
+  expr: histogram_quantile(0.95, sum by (le, proto) (rate(earshot_first_audio_seconds_bucket[10m]))) > 2
+- alert: EarshotAgentUnreachable
+  expr: sum by (proto) (rate(earshot_connection_errors_total[5m])) > 0.1
+- alert: EarshotDroppingAudio
+  expr: sum(rate(earshot_send_queue_dropped_total[5m])) + sum(rate(earshot_playback_dropped_total[5m])) > 0
+```
 
 ## Ready gate
 

@@ -208,6 +208,8 @@ caller→agent audio froze completely (0 frames) while masked, then resumed.
   on-demand (`earshot <uuid> metrics` returns JSON). Fields: `tx/rx-frames`, `tx/rx-bytes`,
   `play-drops`, `commands`, `play-buffered`, `ws-connected`, `ws-reconnects`, `ws-queue-drops`,
   `duration-ms`, `speech-starts`, `talking`, `dtmf`, `masking`.
+- **Prometheus exporter**: `tools/earshot_exporter.py` serves these events as `/metrics`
+  (labels: adapter and error reason only). See [docs/API.md](docs/API.md#prometheus-exporter).
 - **Latency KPIs** — the numbers voice teams optimize, in the same metrics: `first-audio-ms`
   (stream start → agent's first audio), `response-ms` / `response-ms-max` (caller stops speaking →
   agent's first audio, per turn — uses the VAD) + `turns`, and `ws-rtt-ms` (a WebSocket ping/pong

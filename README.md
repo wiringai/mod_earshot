@@ -123,8 +123,9 @@ slow, the module knows whether the caller felt it — including connect time, qu
 agent, and dropped frames, none of which exist inside the agent process. The split is spelled out in
 [docs/MODULE-VS-AGENT.md](docs/MODULE-VS-AGENT.md).
 
-At one call it's a debugger; at ten thousand it's your **fleet latency scoreboard** — ship the events
-to Prometheus/OTel and alert on p95 time-to-first-audio *per vendor*. Every metric is keyed to the
+At one call it's a debugger; at ten thousand it's your **fleet latency scoreboard** — the bundled
+[Prometheus exporter](docs/API.md#prometheus-exporter) (`tools/earshot_exporter.py`) serves the events as
+`/metrics`, so you can alert on p95 time-to-first-audio *per vendor*. Every metric is keyed to the
 **two-key trace** (SIP Call-ID + channel UUID), so a single call stitches together across FreeSWITCH,
 your agent, and your logs. Lifecycle, DTMF, barge-in/turn, and agent-command events flow over the same
 FreeSWITCH event socket — the whole call is observable, the agent untouched.
@@ -258,7 +259,8 @@ Fan-out — many streams on one channel:
 ```
 
 Full option/verb/event reference: **[FEATURES.md](FEATURES.md)** · API detail: **[docs/API.md](docs/API.md)** ·
-internals: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+internals: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · what is tested and how to repeat it:
+**[docs/PROOF.md](docs/PROOF.md)**.
 
 ---
 

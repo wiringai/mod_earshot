@@ -16,6 +16,11 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(EARSHOT_TESTS "Build the unit tests" ON)
+option(EARSHOT_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (tests)" OFF)
+if(EARSHOT_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
 
 # Portable, dependency-free core (codec + protobuf + control-channel guards) shared by
 # the module and tests.
@@ -71,6 +76,17 @@ if(EARSHOT_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME adapters COMMAND test_adapters)
+
+  # Damaged and hostile agent messages into every adapter: no crash, no read or write out of
+  # bounds. Means the most when built with EARSHOT_SANITIZE=ON.
+  add_executable(test_fuzz
+    test/test_fuzz.c
+    test/support/command_dispatch_stubs.c
+    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c)
+  target_include_directories(test_fuzz PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/support
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME fuzz COMMAND test_fuzz)
 
   # The WebSocket transport on a context with one stream and no traffic: teardown and
   # reconnect must not depend on other streams' socket events. Needs libwebsockets (an

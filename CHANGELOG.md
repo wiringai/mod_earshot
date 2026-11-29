@@ -6,6 +6,21 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 ## [Unreleased]
 
 ### Added
+- **A Prometheus exporter**, `tools/earshot_exporter.py`: one standard-library file that
+  listens to the module's events on the event socket and serves them as `/metrics`
+  (streams open and closed, connection errors, audio both ways, drops, time to first audio,
+  slowest response, round trip to the agent). Labels are the adapter and the error reason
+  only. See docs/API.md, "Prometheus exporter".
+- `earshot::connected`, `::reconnected`, `::disconnected` and `::error` carry `stream-id` and
+  `proto`; `earshot::metrics` carries `final=true` on the snapshot every stream sends as it
+  closes.
+- **Hostile-agent tests.** `test_fuzz` feeds every adapter damaged vendor messages and noise
+  (a fixed, reproducible sequence); a new `sanitize` CI job builds the whole unit suite with
+  AddressSanitizer and UndefinedBehaviorSanitizer (`-DEARSHOT_SANITIZE=ON`) and runs the fuzz
+  test long. The live rig's `hostile` scenario does the same to a real FreeSWITCH: damaged
+  messages, 5 MB frames, JSON nested 100,000 deep, 20,000 frames at once.
+- **A load test**, `test/live/load.sh`: the same calls with and without a stream, at rising
+  call counts, with every call's audio checked. Results and how to read them: docs/PROOF.md.
 - **`uuid_audio_stream` can behave like the community mod_audio_stream for playback.** With
   `EARSHOT_COMPAT_PLAYBACK=file` (a channel or global variable) each `streamAudio` block is
   written to `<temp_dir>/<uuid>_<n>.tmp.<ext>` and announced with `mod_audio_stream::play`, and
@@ -60,6 +75,11 @@ All notable changes to Earshot (`mod_earshot`). Format follows
   `earshot::command` audit said `ok:true`. Both now say `ok:false` with the reason in `error`.
 
 ### Fixed
+- A transcriber stream (`proto=assemblyai`, `proto=cartesia`) no longer plays binary
+  messages from the transcriber into the call. Those adapters are documented as audio in
+  only; a binary message was decoded and played all the same.
+- `first-audio-ms` is at least 1 once the agent has sent audio. An agent on the same host
+  can answer in under a millisecond, which read as 0: "no audio yet".
 - **ElevenLabs: the agent's audio is played in the format the agent announces.** The audio
   format is a setting of the agent at ElevenLabs, sent in `conversation_initiation_metadata`;
   the adapter ignored it and decoded with the stream's `codec=`/`rate=`, so an agent set to

@@ -285,8 +285,24 @@ static void es_fire_event(switch_core_session_t *session, const char *subclass,
     switch_event_fire(&event);
 }
 
+/* A connection event of one stream. On top of the channel data it names the stream and its
+ * protocol, so a listener can keep count per stream on a call that runs several. */
+static void es_fire_stream_event(switch_core_session_t *session, const char *subclass, const char *stream_id,
+                                 const char *proto, const char *key, const char *val)
+{
+    switch_event_t *event = NULL;
+    if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, subclass) != SWITCH_STATUS_SUCCESS) return;
+    switch_channel_event_set_data(switch_core_session_get_channel(session), event);
+    switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "stream-id", stream_id);
+    switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "proto", proto);
+    if (key && val) switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, key, val);
+    switch_event_fire(&event);
+}
+
 /* Fire an earshot::metrics event with the current counters (frames/bytes/drops/ws). */
-static void es_fire_metrics(switch_core_session_t *session, es_stream_t *st)
+/* `final` marks the snapshot taken as the stream closes: the one a collector should count a
+ * finished stream by (the periodic and on-demand ones carry the same running totals). */
+static void es_fire_metrics(switch_core_session_t *session, es_stream_t *st, int final)
 {
     switch_event_t *event = NULL;
     switch_channel_t *channel = switch_core_session_get_channel(session);
@@ -324,6 +340,7 @@ static void es_fire_metrics(switch_core_session_t *session, es_stream_t *st)
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms-max","%" SWITCH_UINT64_T_FMT, st->resp_ms_max);
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "turns",          "%" SWITCH_UINT64_T_FMT, st->turns);
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "duration-ms",    "%" SWITCH_UINT64_T_FMT, dur_ms);
+    switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "final", final ? "true" : "false");
     switch_event_fire(&event);
 }
 
@@ -609,6 +626,7 @@ static void es_sink_audio(void *user, const int16_t *pcm, size_t nsamples)
     if (!st->first_audio_seen) {                 /* time-to-first-audio */
         st->first_audio_seen = SWITCH_TRUE;
         if (st->start_time) st->first_audio_ms = (uint64_t)(switch_micro_time_now() - st->start_time) / 1000;
+        if (!st->first_audio_ms) st->first_audio_ms = 1;   /* 0 means "no audio yet"; under 1 ms is still audio */
     }
     if (st->awaiting_response && st->turn_end_time) {   /* per-turn response latency (needs VAD) */
         uint64_t r = (uint64_t)(switch_micro_time_now() - st->turn_end_time) / 1000;
@@ -999,21 +1017,21 @@ static void es_on_ws_event(void *user, int connected, int code, const char *reas
         if (st->session) {
             char shown[256];
             if (st->connects++ == 0)
-                es_fire_event(st->session, EARSHOT_EVENT_CONNECTED, "url", es_url_for_display(st, shown, sizeof shown));
+                es_fire_stream_event(st->session, EARSHOT_EVENT_CONNECTED, st->id[0] ? st->id : "default", es_proto_name(st->proto), "url", es_url_for_display(st, shown, sizeof shown));
             else
-                es_fire_event(st->session, EARSHOT_EVENT_RECONNECTED, "url", es_url_for_display(st, shown, sizeof shown));
+                es_fire_stream_event(st->session, EARSHOT_EVENT_RECONNECTED, st->id[0] ? st->id : "default", es_proto_name(st->proto), "url", es_url_for_display(st, shown, sizeof shown));
         }
     } else if (st->session && code == ES_WS_GAVE_UP) {
         /* Reconnecting was abandoned (reconnect_max= / reconnect_deadline=). One terminal
          * error, and a channel variable the dialplan can branch on to fall back. */
         switch_channel_set_variable(switch_core_session_get_channel(st->session), "earshot_failed", "true");
-        es_fire_event(st->session, EARSHOT_EVENT_ERROR, "reason", "gave_up");
+        es_fire_stream_event(st->session, EARSHOT_EVENT_ERROR, st->id[0] ? st->id : "default", es_proto_name(st->proto), "reason", "gave_up");
         if (st->compat_mas) es_fire_event(st->session, MAS_EVENT_ERROR, "reason", "gave_up");
     } else if (st->session) {
         /* code < 0 = connect/handshake failure, otherwise a normal close (incl. reconnect churn).
          * Safe to fire from the ws service thread: es_ws_stop mutes further callbacks and
          * es_ws_destroy waits for the service thread to go quiescent before we free st. */
-        es_fire_event(st->session, code < 0 ? EARSHOT_EVENT_ERROR : EARSHOT_EVENT_DISCONNECTED,
+        es_fire_stream_event(st->session, code < 0 ? EARSHOT_EVENT_ERROR : EARSHOT_EVENT_DISCONNECTED, st->id[0] ? st->id : "default", es_proto_name(st->proto),
                       "reason", reason ? reason : "");
         if (st->compat_mas)
             es_fire_event(st->session, code < 0 ? MAS_EVENT_ERROR : MAS_EVENT_DISCONNECT,
@@ -1120,7 +1138,7 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
             if (now - st->last_metrics >= (switch_time_t) st->metrics_interval * 1000000) {
                 switch_core_session_t *s = switch_core_media_bug_get_session(bug);
                 st->last_metrics = now;
-                if (s) es_fire_metrics(s, st);
+                if (s) es_fire_metrics(s, st, 0);
             }
         }
         break;
@@ -1173,7 +1191,7 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
             if (st->owns_dtmf_hook) switch_core_event_hook_remove_recv_dtmf(s, es_dtmf_hook);
             switch_channel_set_private(switch_core_session_get_channel(s), es_privkey(s, st->id), NULL);
             es_chan_unlink(switch_core_session_get_channel(s), st);
-            es_fire_metrics(s, st);      /* final snapshot while ws stats are still available */
+            es_fire_metrics(s, st, 1);   /* final snapshot while ws stats are still available */
         }
         /* From here to the end the life lock is held: an API verb, the DTMF hook or a
          * command worker that got hold of st before the private was cleared either
@@ -1565,7 +1583,7 @@ static switch_status_t es_simple(switch_core_session_t *session, const char *ver
     else if (!strcasecmp(verb, "metrics")) {
         es_ws_stats_t ws;
         es_ws_get_stats(st->ws, &ws);
-        es_fire_metrics(session, st);      /* also emit as an event */
+        es_fire_metrics(session, st, 0);   /* also emit as an event */
         stream->write_function(stream,
             "{\"proto\":\"%s\",\"corr\":\"%s\",\"tx_frames\":%llu,\"tx_bytes\":%llu,"
             "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"play_drops\":%llu,\"commands\":%llu,"

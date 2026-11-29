@@ -4,7 +4,7 @@ Real calls through `mod_earshot` on a real FreeSWITCH, with no carrier, no agent
 and no SignalWire token. One command:
 
 ```
-test/live/run.sh              # every scenario, about 12 minutes
+test/live/run.sh              # every scenario, about 15 minutes
 test/live/run.sh basic twilio # only these
 test/live/run.sh --list
 test/live/run.sh --asan       # the module built with AddressSanitizer
@@ -37,6 +37,8 @@ libwebsockets (4.1.6 on Debian 12).
 | `twilio` | `connected`, `start`, `media`, then `stop` as the last message before the close |
 | `adapters` | ElevenLabs audio in the format the agent announces, Gemini's wait for `setupComplete`, Deepgram's KeepAlive through a pause, Twilio's message numbering |
 | `compat` | The mod_audio_stream dialect both ways: played by the module, or written to files and announced with `mod_audio_stream::play` as the community module does, then played over the event socket |
+| `hostile` | A hostile or broken agent, into each of the ten adapters, twice: 400 damaged vendor messages and noise, messages of 1 to 5 MB, JSON nested 100,000 deep, 20,000 frames at once, ten minutes of audio in a burst. FreeSWITCH, the call and the stream must survive, the stream must still work, and memory must not keep growing |
+| `exporter` | The Prometheus exporter against real calls: series present at zero, a stream counted while up and when closed, its frame counter equal to the module's own, an unreachable agent counted as errors, nothing left open |
 | `app` | The dialplan application, not only the API |
 | `pause_fanout` | `pause` and `resume`, and two streams on one call |
 | `verb_race` | 60 rounds of operator commands and caller digits racing a stop or a hangup |
@@ -54,6 +56,19 @@ FreeSWITCH plays a tone of its own with no stream at all (45 of 80 control calls
 belongs to the call FreeSWITCH places to itself in a container, not to the module. The audio
 checks therefore measure the tone with one such hole allowed. With the module playing, the
 agent on time and every block received, the same hole showed in 5 of 80 calls.
+
+## Load
+
+```
+test/live/load.sh            # 50, 100 and 200 calls at once, about 8 minutes
+test/live/load.sh 300 400
+```
+
+The same calls twice at each level, without a stream and with one on every call whose agent talks
+the whole time; the difference is the module's cost. During the second run the agents check that
+every call's audio arrives at 50 frames a second, the module's drop counters are read, and three
+calls are recorded and listened to. Results from one machine and how to read them:
+[docs/PROOF.md](../../docs/PROOF.md).
 
 ## The real pipecat-freeswitch package
 
@@ -74,5 +89,6 @@ keys. A last scenario leaves the variable out and measures what then goes wrong.
 - TLS (`wss://`) and client certificates: see `test/mtls`.
 - Real vendor endpoints. The agent here is a stand-in that speaks each dialect as the vendor documents it;
   it proves the module's side, not that the vendor still behaves as documented.
-- Load. Ten calls at a time is a race test, not a capacity figure.
+- Capacity on your hardware. `load.sh` compares with and without the module on one machine; it does not
+  say how many calls another machine carries.
 - Other FreeSWITCH or libwebsockets versions than the image's.

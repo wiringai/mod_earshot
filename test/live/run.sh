@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh — live calls through mod_earshot on a real FreeSWITCH, in one container.
 #
-#   test/live/run.sh                      every scenario (about 12 minutes)
+#   test/live/run.sh                      every scenario (about 15 minutes)
 #   test/live/run.sh basic twilio         only these (test/live/run.sh --list)
 #   test/live/run.sh --asan               the module built with AddressSanitizer
 #   test/live/run.sh --keep basic         leave the container up afterwards (es-live)
@@ -54,7 +54,7 @@ docker exec "${BUILD_ENV[@]}" "$NAME" /src/test/live/rebuild.sh >/dev/null \
 
 [[ "$UP" -eq 1 ]] && exit 0
 
-docker exec -e LD_PRELOAD= "$NAME" bash -c 'cd /w && python3 -W ignore live_test.py "$@"' _ ${ARGS[@]+"${ARGS[@]}"}
+docker exec -e LD_PRELOAD= -e RIG_ASAN="$ASAN" "$NAME" bash -c 'cd /w && python3 -W ignore live_test.py "$@"' _ ${ARGS[@]+"${ARGS[@]}"}
 rc=$?
 
 if [[ "$ASAN" -eq 1 ]]; then
