@@ -77,7 +77,8 @@ limit, whose `WRITE_REPLACE` path is validated with real audio, full duplex, on 
 - **Multi-stream fan-out** — agent + live transcription + supervisor on one call.
 - **Latency KPIs** — time-to-first-audio, per-turn response time, WebSocket RTT, measured at the
   edge (what the caller hears), which agent-side metrics cannot see.
-- **Codecs + resampling** — G.711 µ-law/a-law + L16, transparent 8k/16k/24k.
+- **Codecs + resampling** — G.711 µ-law/a-law + L16, transparent 8k/16k/24k; Opus (`codec=opus`) for
+  low-bitrate links to a native agent.
 - **Built on libwebsockets** — the WebSocket transport rides the mature, high-performance
   [libwebsockets](https://libwebsockets.org) library (not a hand-rolled RFC-6455 client), on a
   shared service-loop pool that scales with sessions, not threads.
@@ -144,7 +145,7 @@ call without touching the media path, the agent, or the WebSocket. Nothing extra
 Node (`modesl`), Python (`greenswitch`), Go — receives them the instant they fire. Every event is tagged
 with the channel `Unique-ID` and the correlation id, so you can act on one specific call.
 
-Earshot fires **ten typed events** (subclass `earshot::…`):
+Earshot fires **eleven typed events** (subclass `earshot::…`):
 
 | Event | Fires when | Key headers |
 |---|---|---|
@@ -152,6 +153,7 @@ Earshot fires **ten typed events** (subclass `earshot::…`):
 | `earshot::reconnected` | the agent came back after the connection was lost | `url` |
 | `earshot::ready` | playback gate opens — the caller won't answer into silence | `corr` |
 | `earshot::speech_started` / `…stopped` | module-side VAD marks a caller turn boundary | `corr` |
+| `earshot::turn` | the agent answered the caller: how long they waited | `response-ms`, `speech-ms`, `at-ms` |
 | `earshot::dtmf` | caller pressed a digit (redacted inside a PCI mask window) | `digit` \| `masked` |
 | `earshot::command` | the agent ran a whitelisted call-control action (audit trail) | `action`, `api`, `ok`, `result` |
 | `earshot::metrics` | periodic / on-close / on-demand | latency KPIs + counters |
@@ -191,7 +193,7 @@ messages as one generic event, Earshot emits a **typed call lifecycle** an appli
 
 ## 60-second quickstart
 
-**1. Build & install** (needs FreeSWITCH dev headers + `libwebsockets-dev`):
+**1. Build & install** (needs FreeSWITCH dev headers + `libwebsockets-dev`; add `libopus-dev` for `codec=opus`):
 
 ```bash
 cmake -S . -B build && cmake --build build

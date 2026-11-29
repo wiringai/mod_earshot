@@ -104,8 +104,9 @@ None of these are faults in those products. They follow from where the call ends
 ## When not to use Earshot
 
 - **You have no FreeSWITCH and no other reason to run one.** See above.
-- **You need wideband audio end to end.** Earshot carries G.711 and 16-bit PCM over the
-  WebSocket today. Opus is on the [roadmap](../ROADMAP.md), not shipped.
+- **You need wideband audio from a vendor's own protocol.** Earshot carries Opus only to an
+  agent that speaks its native protocol ([`codec=opus`](API.md#opus)); the vendor adapters carry
+  G.711 or 16-bit PCM, as those vendors' WebSocket protocols do.
 - **The link between FreeSWITCH and the agent loses packets.** A WebSocket is TCP: one lost
   packet holds up the audio behind it. Keep the agent close to FreeSWITCH (same region, private
   network). Across a poor link, RTP to a SIP endpoint copes better.

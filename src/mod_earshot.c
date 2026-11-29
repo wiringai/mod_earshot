@@ -16,6 +16,8 @@
 
 #include <switch.h>
 #include "es_codec.h"   /* es_codec_t + G.711/L16 (unit-tested) */
+#include "es_opus.h"    /* codec=opus, when built with libopus */
+#include "es_turn.h"    /* the caller's wait for the agent, turn by turn (unit-tested) */
 #include "es_ws.h"      /* WebSocket transport (bounded outbound queue lives here) */
 #include "es_proto.h"
 #include "es_util.h"    /* URL limit + redaction, option-key split (pure C, unit-tested) */   /* protocol adapters: native / twilio / ... */
@@ -29,6 +31,7 @@
 #define EARSHOT_EVENT_COMMAND      "earshot::command"
 #define EARSHOT_EVENT_SPEECH_START "earshot::speech_started"
 #define EARSHOT_EVENT_SPEECH_STOP  "earshot::speech_stopped"
+#define EARSHOT_EVENT_TURN         "earshot::turn"
 #define EARSHOT_EVENT_DTMF         "earshot::dtmf"
 #define EARSHOT_EVENT_TRANSCRIPT   "earshot::transcript"
 /* mod_audio_stream dialect: fired IN ADDITION to the earshot::* events when a stream was
@@ -59,7 +62,8 @@
 #define EARSHOT_BUG_NAME           "earshot"
 
 #define EARSHOT_SYNTAX \
-    "<uuid> start <url> [id=<name>] [codec=l16|pcmu|pcma] [rate=8000|16000|24000] [dir=in|out|both]\n" \
+    "<uuid> start <url> [id=<name>] [codec=l16|pcmu|pcma|opus] [rate=8000|16000|24000] [dir=in|out|both]\n" \
+    "\t  codec=opus (proto=native): rate=8000|12000|16000|24000|48000 [opus_bitrate=<bits/s>] [opus_frame=20|40|60]\n" \
     "\t  fan-out: many streams per channel via id=; dir=in is a read-only fork (transcription/monitor)\n" \
     "\t\t[proto=native|twilio|openai|deepgram|elevenlabs|gemini|pipecat|vapi|assemblyai|cartesia]\n" \
     "\t\t[ready=firstframe|connect|manual]\n" \
@@ -132,6 +136,8 @@ typedef struct es_stream {
     char             url[ES_URL_MAX + 1];
     es_codec_t       codec;
     int              rate;          /* negotiated wire rate */
+    int              opus_bitrate;  /* codec=opus: bits per second, 0 = libopus' choice for the rate */
+    int              opus_frame;    /* codec=opus: ms of audio per packet (20, 40, 60), 0 = 20 */
     es_dir_t         dir;
     es_proto_kind_t  proto;
     char             corr[256];    /* correlation id (auto -> Call-ID + UUID) */
@@ -226,9 +232,7 @@ typedef struct es_stream {
     /* latency KPIs */
     switch_bool_t    first_audio_seen;
     uint64_t         first_audio_ms;        /* start -> first agent audio frame */
-    switch_bool_t    awaiting_response;     /* caller stopped talking, waiting on the agent */
-    switch_time_t    turn_end_time;         /* last speech_stopped (µs) */
-    uint64_t         resp_ms_last, resp_ms_max, turns;  /* per-turn response latency */
+    es_turn_t        turn;          /* the caller's wait per turn (needs VAD); guarded by play_mutex */
 } es_stream_t;
 
 /* --------------------------------------------------------------------------
@@ -299,6 +303,28 @@ static void es_fire_stream_event(switch_core_session_t *session, const char *sub
     switch_event_fire(&event);
 }
 
+/* A moment (µs, as switch_micro_time_now gives it) as milliseconds from the stream's start. */
+static uint64_t es_stream_ms(const es_stream_t *st, int64_t at_us)
+{
+    return (at_us > 0 && st->start_time && at_us > (int64_t) st->start_time)
+         ? (uint64_t) (at_us - (int64_t) st->start_time) / 1000 : 0;
+}
+
+/* earshot::turn: the agent answered; how long the caller waited for it. */
+static void es_fire_turn(switch_core_session_t *session, es_stream_t *st, const es_turn_result_t *r)
+{
+    switch_event_t *event = NULL;
+    if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, EARSHOT_EVENT_TURN) != SWITCH_STATUS_SUCCESS) return;
+    switch_channel_event_set_data(switch_core_session_get_channel(session), event);
+    switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "corr", st->corr);
+    switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "stream-id", st->id[0] ? st->id : "default");
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "turn",        "%" SWITCH_UINT64_T_FMT, (uint64_t) r->n);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms", "%" SWITCH_UINT64_T_FMT, (uint64_t) r->response_ms);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "speech-ms",   "%" SWITCH_UINT64_T_FMT, (uint64_t) r->speech_ms);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "at-ms",       "%" SWITCH_UINT64_T_FMT, es_stream_ms(st, r->caller_end));
+    switch_event_fire(&event);
+}
+
 /* Fire an earshot::metrics event with the current counters (frames/bytes/drops/ws). */
 /* `final` marks the snapshot taken as the stream closes: the one a collector should count a
  * finished stream by (the periodic and on-demand ones carry the same running totals). */
@@ -336,9 +362,17 @@ static void es_fire_metrics(switch_core_session_t *session, es_stream_t *st, int
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "ws-queue-drops", "%" SWITCH_UINT64_T_FMT, ws.queue_drops);
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "ws-rtt-ms",      "%ld", ws.rtt_ms);
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "first-audio-ms", "%" SWITCH_UINT64_T_FMT, st->first_audio_ms);
-    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms",    "%" SWITCH_UINT64_T_FMT, st->resp_ms_last);
-    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms-max","%" SWITCH_UINT64_T_FMT, st->resp_ms_max);
-    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "turns",          "%" SWITCH_UINT64_T_FMT, st->turns);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms",    "%" SWITCH_UINT64_T_FMT, st->turn.last_ms);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-ms-max","%" SWITCH_UINT64_T_FMT, st->turn.max_ms);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "turns",          "%" SWITCH_UINT64_T_FMT, st->turn.turns);
+    /* where in the stream the slowest turn was (ms from its start to the caller's last sound),
+     * how often the caller stopped with the agent still talking, and how long a caller who
+     * has had no answer has been waiting: on the final event, the wait they gave up on */
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "response-max-at-ms", "%" SWITCH_UINT64_T_FMT,
+                            es_stream_ms(st, st->turn.max_end));
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "overlaps",       "%" SWITCH_UINT64_T_FMT, st->turn.overlaps);
+    switch_event_add_header(event, SWITCH_STACK_BOTTOM, "waiting-ms",     "%" SWITCH_UINT64_T_FMT,
+                            es_turn_waiting_ms(&st->turn, switch_micro_time_now()));
     switch_event_add_header(event, SWITCH_STACK_BOTTOM, "duration-ms",    "%" SWITCH_UINT64_T_FMT, dur_ms);
     switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "final", final ? "true" : "false");
     switch_event_fire(&event);
@@ -485,6 +519,10 @@ static switch_bool_t es_apply_option(es_stream_t *st, const char *kv)
         st->codec = es_codec_from_name(val);   /* es_codec.h */
     } else if (!strcasecmp(key, "rate")) {
         st->rate = atoi(val);
+    } else if (!strcasecmp(key, "opus_bitrate")) {
+        st->opus_bitrate = atoi(val);
+    } else if (!strcasecmp(key, "opus_frame")) {
+        st->opus_frame = atoi(val);
     } else if (!strcasecmp(key, "dir")) {
         st->dir = !strcasecmp(val, "in") ? ES_DIR_IN :
                   !strcasecmp(val, "out") ? ES_DIR_OUT : ES_DIR_BOTH;
@@ -627,13 +665,6 @@ static void es_sink_audio(void *user, const int16_t *pcm, size_t nsamples)
         st->first_audio_seen = SWITCH_TRUE;
         if (st->start_time) st->first_audio_ms = (uint64_t)(switch_micro_time_now() - st->start_time) / 1000;
         if (!st->first_audio_ms) st->first_audio_ms = 1;   /* 0 means "no audio yet"; under 1 ms is still audio */
-    }
-    if (st->awaiting_response && st->turn_end_time) {   /* per-turn response latency (needs VAD) */
-        uint64_t r = (uint64_t)(switch_micro_time_now() - st->turn_end_time) / 1000;
-        st->awaiting_response = SWITCH_FALSE;
-        st->resp_ms_last = r;
-        if (r > st->resp_ms_max) st->resp_ms_max = r;
-        st->turns++;
     }
     if (!ES_LOAD(st->ready)) {
         /* first-frame gate opens here; connect/manual gates are opened elsewhere */
@@ -1084,6 +1115,11 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
                 if (vs == SWITCH_VAD_STATE_START_TALKING && !st->talking) {
                     switch_core_session_t *s = switch_core_media_bug_get_session(bug);
                     st->talking = SWITCH_TRUE; st->speech_starts++;
+                    if (st->play_mutex) {        /* the detector reports a start vad_voice_ms after it happened */
+                        switch_mutex_lock(st->play_mutex);
+                        es_turn_caller_started(&st->turn, (int64_t) switch_micro_time_now() - (int64_t) st->vad_voice_ms * 1000);
+                        switch_mutex_unlock(st->play_mutex);
+                    }
                     if (s) {
                         switch_channel_set_variable(switch_core_session_get_channel(s), "earshot_talking", "true");
                         es_fire_event(s, EARSHOT_EVENT_SPEECH_START, "corr", st->corr);
@@ -1106,8 +1142,12 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
                     switch_core_session_t *s = switch_core_media_bug_get_session(bug);
                     st->talking = SWITCH_FALSE;
                     st->barge_pending = SWITCH_FALSE;            /* speech ended before the gate -> it was a backchannel */
-                    st->turn_end_time = switch_micro_time_now();   /* start the response-latency clock */
-                    st->awaiting_response = SWITCH_TRUE;
+                    if (st->play_mutex) {        /* and a stop vad_silence_ms after the caller's last sound:
+                                                  * the wait for the agent is counted from that sound */
+                        switch_mutex_lock(st->play_mutex);
+                        es_turn_caller_stopped(&st->turn, (int64_t) switch_micro_time_now() - (int64_t) st->vad_silence_ms * 1000);
+                        switch_mutex_unlock(st->play_mutex);
+                    }
                     if (s) {
                         switch_channel_set_variable(switch_core_session_get_channel(s), "earshot_talking", "false");
                         es_fire_event(s, EARSHOT_EVENT_SPEECH_STOP, "corr", st->corr);
@@ -1153,11 +1193,18 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
             switch_size_t need = frame->datalen, got = 0;
             es_mark_t *due = NULL;
             switch_time_t now = switch_micro_time_now();
+            es_turn_result_t turn;
+            int turn_done = 0;
             switch_mutex_lock(st->play_mutex);
             if (!ES_LOAD(st->paused) && switch_buffer_inuse(st->play_buf) >= need) {
                 got = switch_buffer_read(st->play_buf, frame->data, need);
                 st->play_out += got;
             }
+            /* the caller's wait is measured here, where the agent's audio enters the call:
+             * received but not yet played, or silence, is not an answer */
+            if (st->vad)
+                turn_done = es_turn_agent_frame(&st->turn, (int64_t) now,
+                                                got && es_turn_audible((const int16_t *) frame->data, got / 2), &turn);
             due = es_marks_due_locked(st, need);
             switch_mutex_unlock(st->play_mutex);
             if (got == need) {
@@ -1173,6 +1220,10 @@ static switch_bool_t es_media_bug_cb(switch_media_bug_t *bug, void *user_data, s
              * hold music or the far party keep flowing. Replacing it with zeros here muted the
              * controller's ringback until the agent's first word. */
             switch_core_media_bug_set_write_replace_frame(bug, frame);
+            if (turn_done) {
+                switch_core_session_t *s = switch_core_media_bug_get_session(bug);
+                if (s) es_fire_turn(s, st, &turn);
+            }
             /* Twilio marks: echo each one once the audio queued before it has played (or was
              * discarded by a flush), in order. */
             while (due) {
@@ -1373,6 +1424,17 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
         st->bug_flags = flags;
     }
 
+    /* Opus is refused, not quietly replaced, where it cannot work: the agent would be
+     * decoding one codec and receiving another. */
+    if (st->codec == ES_CODEC_OPUS) {
+        const char *why = NULL;
+        if (st->proto != ES_PROTO_NATIVE)       why = "codec=opus works with proto=native only";
+        else if (!es_opus_available())          why = "this build of mod_earshot has no Opus (libopus was not found when it was compiled)";
+        else if (!es_opus_rate_ok(st->rate))    why = "codec=opus needs rate=8000, 12000, 16000, 24000 or 48000";
+        else if (st->opus_frame && !es_opus_frame_ok(st->opus_frame)) why = "opus_frame= is 20, 40 or 60 (ms)";
+        if (why) { stream->write_function(stream, "-ERR %s\n", why); return SWITCH_STATUS_FALSE; }
+    }
+
     /* protocol adapter (native/twilio/openai/deepgram): some protos pin the wire codec.
      * openai/deepgram may take a full session config from a channel variable. The adapter
      * resamples between the channel rate and the wire rate when they differ. */
@@ -1396,6 +1458,7 @@ static switch_status_t es_start_stream(switch_core_session_t *session, int argc,
         st->proto_ctx = es_proto_create(st->proto, st->codec, st->rate, chan_rate, st->corr,
                                         switch_core_session_get_uuid(session),
                                         switch_channel_get_variable(channel, "EARSHOT_SESSION_CONFIG"));
+        es_proto_set_opus(st->proto_ctx, st->opus_bitrate, st->opus_frame);
         es_proto_set_setvar_allow(st->proto_ctx, st->setvar_allow);  /* borrowed; st outlives the ctx */
         es_proto_set_cmd_policy(st->proto_ctx, st->dialplan_allow, st->record_dirs, st->media_schemes);
         es_proto_set_record_base(st->proto_ctx, SWITCH_GLOBAL_dirs.recordings_dir);
@@ -1589,6 +1652,7 @@ static switch_status_t es_simple(switch_core_session_t *session, const char *ver
             "\"rx_frames\":%llu,\"rx_bytes\":%llu,\"play_drops\":%llu,\"commands\":%llu,"
             "\"speech_starts\":%llu,\"barges\":%llu,\"talking\":%d,\"dtmf\":%llu,\"masking\":%d,\"play_buffered\":%u,"
             "\"first_audio_ms\":%llu,\"response_ms\":%llu,\"response_ms_max\":%llu,\"turns\":%llu,"
+            "\"response_max_at_ms\":%llu,\"overlaps\":%llu,\"waiting_ms\":%llu,"
             "\"ws_connected\":%d,\"ws_reconnects\":%u,\"ws_queue_drops\":%llu,\"ws_rtt_ms\":%ld}\n",
             es_proto_name(st->proto), st->corr,
             (unsigned long long) st->tx_frames, (unsigned long long) st->tx_bytes,
@@ -1597,8 +1661,10 @@ static switch_status_t es_simple(switch_core_session_t *session, const char *ver
             (unsigned long long) st->speech_starts, (unsigned long long) st->barges, st->talking,
             (unsigned long long) st->dtmf_count, ES_LOAD(st->masking),
             st->play_buf ? (unsigned) switch_buffer_inuse(st->play_buf) : 0,
-            (unsigned long long) st->first_audio_ms, (unsigned long long) st->resp_ms_last,
-            (unsigned long long) st->resp_ms_max, (unsigned long long) st->turns,
+            (unsigned long long) st->first_audio_ms, (unsigned long long) st->turn.last_ms,
+            (unsigned long long) st->turn.max_ms, (unsigned long long) st->turn.turns,
+            (unsigned long long) es_stream_ms(st, st->turn.max_end), (unsigned long long) st->turn.overlaps,
+            (unsigned long long) es_turn_waiting_ms(&st->turn, switch_micro_time_now()),
             ws.connected, ws.reconnects, (unsigned long long) ws.queue_drops, ws.rtt_ms);
         switch_mutex_unlock(st->cmd_ws_mutex);
         return SWITCH_STATUS_SUCCESS;
@@ -1706,6 +1772,23 @@ static switch_status_t es_compat(switch_core_session_t *session, int argc, char 
         nargv[n++] = (char *) "proto=native";
         nargv[n++] = (char *) "codec=l16";
         nargv[n++] = switch_core_session_sprintf(session, "rate=%d", hz);
+        /* The dialect's own syntax has no room for earshot's start options, so they come in a
+         * channel variable: EARSHOT_COMPAT_OPTIONS="vad=on metrics=10". What the dialect itself
+         * fixes (protocol, codec, rate, the stream's name) cannot be changed this way. */
+        {
+            const char *extra = switch_channel_get_variable(switch_core_session_get_channel(session), "EARSHOT_COMPAT_OPTIONS");
+            char *dup = !zstr(extra) ? switch_core_session_strdup(session, extra) : NULL, *tok, *save = NULL;
+            for (tok = dup ? strtok_r(dup, " ", &save) : NULL; tok && n < ES_MAX_ARGV - 1; tok = strtok_r(NULL, " ", &save)) {
+                if (!strncasecmp(tok, "proto=", 6) || !strncasecmp(tok, "codec=", 6) ||
+                    !strncasecmp(tok, "rate=", 5) || !strncasecmp(tok, "id=", 3)) {
+                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                        "earshot: EARSHOT_COMPAT_OPTIONS: '%.*s' is fixed by the audio_stream dialect; ignored\n",
+                        (int) (strchr(tok, '=') - tok), tok);
+                    continue;
+                }
+                nargv[n++] = tok;
+            }
+        }
         /* everything after <rate> is the metadata JSON (it contains spaces), sent to the
          * agent as the first text frame; the dialect's events are mirrored for the caller. */
         {
@@ -1851,6 +1934,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_earshot_load)
     switch_event_reserve_subclass(EARSHOT_EVENT_COMMAND);
     switch_event_reserve_subclass(EARSHOT_EVENT_SPEECH_START);
     switch_event_reserve_subclass(EARSHOT_EVENT_SPEECH_STOP);
+    switch_event_reserve_subclass(EARSHOT_EVENT_TURN);
     switch_event_reserve_subclass(EARSHOT_EVENT_DTMF);
     switch_event_reserve_subclass(MAS_EVENT_JSON);
     switch_event_reserve_subclass(MAS_EVENT_DISCONNECT);
@@ -1984,6 +2068,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_earshot_shutdown)
     switch_event_free_subclass(EARSHOT_EVENT_DISCONNECTED);
     switch_event_free_subclass(EARSHOT_EVENT_ERROR);
     switch_event_free_subclass(EARSHOT_EVENT_METRICS);
+    switch_event_free_subclass(EARSHOT_EVENT_TURN);
     switch_event_free_subclass(EARSHOT_EVENT_READY);
     switch_event_free_subclass(EARSHOT_EVENT_COMMAND);
     switch_event_free_subclass(EARSHOT_EVENT_SPEECH_START);

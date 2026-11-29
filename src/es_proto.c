@@ -7,6 +7,7 @@
 #include "es_util.h"     /* agent sample-rate allowlist (pure C, unit-tested) */
 #include <string.h>
 #include <strings.h>
+#include "es_opus.h"
 #include <stdlib.h>
 
 struct es_proto_ctx {
@@ -41,6 +42,7 @@ struct es_proto_ctx {
     es_codec_t      in_codec;   /* elevenlabs: the format the agent said its audio is in */
     int             fmt_warned; /* elevenlabs: a mismatch of the caller-audio format was already logged */
     long            last_tx_ms; /* deepgram: when caller audio or a KeepAlive last went out */
+    es_opus_t      *opus;       /* native codec=opus: encoder (media thread) + decoder (receive thread) */
     uint8_t         agg[8192];  /* assemblyai: coalesce ~20ms frames into >=50ms chunks (AAI err 3007) */
     size_t          agg_len;
 };
@@ -164,6 +166,10 @@ es_proto_ctx_t *es_proto_create(es_proto_kind_t kind, es_codec_t codec,
     p->chan_rate = chan_rate > 0 ? chan_rate : 8000;
     if (kind == ES_PROTO_GEMINI) { p->rate = 16000; p->rate_out = 24000; }  /* Gemini: 16k in / 24k out */
     if (kind == ES_PROTO_PIPECAT && wire_rate <= 8000) { p->rate = 16000; p->rate_out = 16000; }  /* pipecat default 16k */
+    if (codec == ES_CODEC_OPUS) {
+        /* Opus is carried by the native protocol only, one packet per binary message. */
+        if (kind != ES_PROTO_NATIVE || !(p->opus = es_opus_create(p->rate, 0, 0))) { free(p); return NULL; }
+    }
     p->cfg       = (cfg && *cfg) ? strdup(cfg) : NULL;
     switch_copy_string(p->call_id, call_id ? call_id : "", sizeof p->call_id);
     switch_copy_string(p->channel_uuid, channel_uuid ? channel_uuid : "", sizeof p->channel_uuid);
@@ -180,6 +186,12 @@ es_proto_ctx_t *es_proto_create(es_proto_kind_t kind, es_codec_t codec,
 }
 
 void es_proto_set_ws(es_proto_ctx_t *p, es_ws_t *ws) { if (p) p->ws = ws; }
+void es_proto_set_opus(es_proto_ctx_t *p, int bps, int frame_ms)
+{
+    es_opus_t *o;
+    if (!p || !p->opus || (bps <= 0 && !frame_ms)) return;
+    if ((o = es_opus_create(p->rate, bps, frame_ms))) { es_opus_destroy(p->opus); p->opus = o; }   /* before any audio */
+}
 
 /* Operator allowlist of channel-variable names the agent may set via the `setvar` command.
  * The pointer is borrowed (must outlive the ctx); NULL/empty means no variable is settable. */
@@ -228,6 +240,7 @@ void es_proto_destroy(es_proto_ctx_t *p)
     es_files_remove(p);
     if (p->rs_out) switch_resample_destroy(&p->rs_out);
     if (p->rs_in)  switch_resample_destroy(&p->rs_in);
+    es_opus_destroy(p->opus);
     free(p->cfg);
     free(p);
 }
@@ -236,6 +249,7 @@ void es_proto_send_start(es_proto_ctx_t *p, es_ws_t *ws)
 {
     char msg[1200];
     if (!p || !ws) return;
+    es_opus_decoder_reset(p->opus);   /* a new connection is a new stream from the agent */
 
     if (p->kind == ES_PROTO_TWILIO) {
         es_send_text_z(ws, "{\"event\":\"connected\",\"protocol\":\"Call\",\"version\":\"1.0.0\"}");
@@ -342,6 +356,11 @@ void es_proto_send_dtmf(es_proto_ctx_t *p, es_ws_t *ws, const char *digit)
 }
 
 /* ---- outbound audio (caller -> agent) ----------------------------------- */
+static void es_opus_emit(void *user, const uint8_t *pkt, size_t len)
+{
+    es_ws_send_binary((es_ws_t *) user, pkt, len);
+}
+
 void es_proto_send_audio(es_proto_ctx_t *p, es_ws_t *ws, const int16_t *pcm, size_t nsamples)
 {
     uint8_t enc[SWITCH_RECOMMENDED_BUFFER_SIZE];
@@ -425,6 +444,10 @@ void es_proto_send_audio(es_proto_ctx_t *p, es_ws_t *ws, const int16_t *pcm, siz
         return;
     }
 
+    if (p->opus) {                               /* native codec=opus: one packet per message */
+        es_opus_encode(p->opus, pcm, nsamples, es_opus_emit, ws);
+        return;
+    }
     /* native + deepgram + vapi: raw codec-coded binary frame */
     nb = es_encode(p->codec, pcm, nsamples, enc);
     if (nb != (size_t) -1) es_ws_send_binary(ws, enc, nb);
@@ -988,6 +1011,12 @@ void es_proto_on_binary(es_proto_ctx_t *p, const void *data, size_t len, const e
     /* A transcriber has nothing to play: whatever binary it sends is not put into the call. */
     if (p->kind == ES_PROTO_ASSEMBLYAI || p->kind == ES_PROTO_CARTESIA) return;
     if (p->kind == ES_PROTO_PIPECAT) { es_pipecat_on_binary(p, (const uint8_t *) data, len, sink); return; }
+    if (p->opus) {                               /* native codec=opus: each message is one packet */
+        int16_t pcm[ES_OPUS_MAX_SAMPLES];
+        int ns = es_opus_decode(p->opus, (const uint8_t *) data, len, pcm);
+        if (ns > 0) es_emit_audio(p, pcm, (size_t) ns, sink);
+        return;
+    }
     /* native + deepgram + vapi: raw codec-coded audio, any length */
     es_decode_chunked(p, p->codec, (const uint8_t *) data, len, sink);
 }

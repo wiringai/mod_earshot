@@ -6,10 +6,11 @@ with Docker and nothing else: no carrier, no vendor keys, no SignalWire token.
 
 | Question | Test | Result |
 |---|---|---|
-| Does it work on a real call? | `test/live/run.sh`: 18 scenarios of real calls on a real FreeSWITCH | 278 of 278 checks pass |
+| Does it work on a real call? | `test/live/run.sh`: 20 scenarios of real calls on a real FreeSWITCH | 317 of 317 checks pass |
 | Can a broken or hostile agent crash FreeSWITCH? | `test/live/run.sh hostile`, and the `fuzz` unit test under sanitizers | no: see below |
 | What does it cost per call? | `test/live/load.sh` | about 0.2 to 0.35 MB of memory and no thread; 300 streaming calls at once with no audio lost |
 | Does it leak or corrupt memory? | `test/live/run.sh --asan`; the unit suite with AddressSanitizer and UBSan | no errors; see below for the one known leak, which is libwebsockets' |
+| Are the latency figures right? | `test/live/run.sh turns`: an agent that answers after known delays | yes, to within a few tens of ms: see below |
 | Can I watch it in production? | `tools/earshot_exporter.py`, checked by `test/live/run.sh exporter` | [Prometheus exporter](API.md#prometheus-exporter) |
 
 ## A hostile or broken agent
@@ -72,12 +73,31 @@ How to read it:
   and the CPU readings of a virtual machine move by several points between identical runs. Run it
   on the hardware you will use: `test/live/load.sh 200 400`.
 
+## The caller's wait
+
+`test/live/run.sh turns`: the caller speaks in bursts, and the agent answers each one a set time
+after it hears the burst end, sending silence in between. The module's figure for each turn is
+compared with what the agent did.
+
+| The agent answered after | The module measured |
+|---|---|
+| 700 ms | 760 ms |
+| 1,800 ms | 1,840 ms |
+| 300 ms | 320 ms |
+
+The difference is the path the audio takes each way. The third turn is answered faster than the
+speech detector reports the caller's stop (500 ms), and is still measured. The same scenario
+checks that a fourth burst the agent never answers shows as a caller left waiting, that an agent
+talking over the caller is counted as an overlap and not as a turn, and that nothing is reported
+when the detector is off. The caller here is a tone, detected by energy; how well the detector
+finds the end of real speech on a noisy line is not what this measures.
+
 ## Memory safety
 
-- The unit suite (12 tests) passes when built with AddressSanitizer and UndefinedBehaviorSanitizer,
+- The unit suite (14 tests) passes when built with AddressSanitizer and UndefinedBehaviorSanitizer,
   on every push.
 - `test/live/run.sh --asan` builds the module itself with AddressSanitizer and runs the live
-  scenarios through it. Result: no AddressSanitizer report over all 18 scenarios.
+  scenarios through it. Result: no AddressSanitizer report over all 20 scenarios.
 - One leak is known and suppressed in the sanitizer job (`test/support/lsan.supp`): when the
   transport shuts down, libwebsockets 4.x frees the client TLS context of only one of its
   per-core contexts. It is about 10 KB per core, once, when the module is unloaded, and it

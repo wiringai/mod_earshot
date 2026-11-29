@@ -4,7 +4,7 @@
  *
  * FreeSWITCH channels carry 16-bit linear PCM (L16). On the wire we may send
  * L16, or G.711 (mu-law / a-law) to halve the bytes and match telephony.
- * Opus is a later tier and lives in its own unit.
+ * Opus keeps state between frames and lives in its own unit (es_opus).
  *
  * Copyright (c) 2026 Varun Pratap Singh. MIT License.
  */
@@ -18,7 +18,7 @@ typedef enum {
     ES_CODEC_L16 = 0,   /* 16-bit linear PCM, host byte order (passthrough) */
     ES_CODEC_PCMU,      /* G.711 mu-law, 8-bit */
     ES_CODEC_PCMA,      /* G.711 a-law, 8-bit */
-    ES_CODEC_OPUS       /* handled elsewhere; not implemented here */
+    ES_CODEC_OPUS       /* stateful: see es_opus.h; es_encode/es_decode refuse it */
 } es_codec_t;
 
 /* Single-sample conversions (branch-friendly, no allocation). */

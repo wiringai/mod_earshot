@@ -9,6 +9,7 @@
 #include "es_proto.h"
 #include "es_pb.h"
 #include "es_codec.h"
+#include "es_opus.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -22,6 +23,15 @@ static void on_audio(void *u, const int16_t *p, size_t n)
 }
 static void nc(void *u) { (void) u; }
 static void reset(void) { ngot = 0; calls = 0; }
+
+/* what the adapter sent as binary, kept so it can be played back to it */
+static struct { uint8_t d[ES_OPUS_MAX_PACKET]; size_t n; } sent[400];
+static size_t nsent, sent_bytes;
+static void keep_binary(const void *d, size_t l)
+{
+    if (nsent < 400 && l <= ES_OPUS_MAX_PACKET) { memcpy(sent[nsent].d, d, l); sent[nsent].n = l; nsent++; }
+    sent_bytes += l;
+}
 
 static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("    !! FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -134,6 +144,45 @@ int main(void)
         CHECK(ngot == n, "24 kHz audio was dropped");
         printf("  hostile agent sample rates dropped, supported rates still play\n");
         es_proto_destroy(p);
+    }
+
+    /* --- native Opus: caller audio leaves as 20 ms packets, and the same packets sent
+     *     back as agent audio are played; a damaged packet is dropped, not played --- */
+    {
+        es_proto_ctx_t *p = es_proto_create(ES_PROTO_NATIVE, ES_CODEC_OPUS, 16000, 16000, "c", "u", 0);
+        CHECK(es_proto_create(ES_PROTO_NATIVE, ES_CODEC_OPUS, 11025, 8000, "c", "u", 0) == NULL,
+              "Opus at a rate it does not have must be refused");
+        CHECK(es_proto_create(ES_PROTO_DEEPGRAM, ES_CODEC_OPUS, 16000, 8000, "c", "u", 0) == NULL,
+              "Opus on a vendor protocol must be refused");
+        if (!es_opus_available()) {
+            CHECK(p == NULL, "without libopus codec=opus must be refused");
+            printf("  native Opus: built without libopus, refusal checked\n");
+        } else if (!p) {
+            CHECK(0, "native Opus stream could not be created");
+        } else {
+            int16_t frame[160]; size_t i, f; uint8_t bad[40];
+            es_proto_set_opus(p, 16000, 20);
+            nsent = 0; sent_bytes = 0; stub_on_send_binary = keep_binary;
+            for (f = 0; f < 200; f++) {                       /* 2 s in 10 ms pieces */
+                for (i = 0; i < 160; i++) frame[i] = (int16_t) (6000 * ((int) ((f * 160 + i) % 36) - 18) / 18);
+                es_proto_send_audio(p, (es_ws_t *) 1, frame, 160);
+            }
+            stub_on_send_binary = NULL;
+            CHECK(nsent == 100, "2 s of caller audio: %zu packets, expected 100", nsent);
+            CHECK(sent_bytes * 8 / 2 < 20000, "asked for 16 kbit/s, sent %zu bit/s", sent_bytes * 8 / 2);
+            reset();
+            for (i = 0; i < nsent; i++) es_proto_on_binary(p, sent[i].d, sent[i].n, &sink);
+            CHECK(ngot == 32000, "100 packets played back: %zu samples, expected 32000", ngot);
+            reset();
+            memset(bad, 0xFF, sizeof bad);
+            es_proto_on_binary(p, bad, 1, &sink);             /* a header that promises frames that are not there */
+            CHECK(ngot == 0, "a damaged Opus packet was played (%zu samples)", ngot);
+            es_proto_send_start(p, (es_ws_t *) 1);            /* a reconnect: decoder starts again */
+            reset(); es_proto_on_binary(p, sent[50].d, sent[50].n, &sink);
+            CHECK(ngot == 320, "after a reconnect a packet gives %zu samples, expected 320", ngot);
+            printf("  native Opus: %zu packets, %zu bit/s, played back whole\n", nsent, sent_bytes * 8 / 2);
+            es_proto_destroy(p);
+        }
     }
 
     free(got);

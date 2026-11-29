@@ -119,7 +119,7 @@ Legend: ☐ todo · ◐ in progress · ☑ done · ✗ considered, rejected
   **mutes caller→agent audio and redacts DTMF to the agent** during card entry while digits still reach
   FreeSWITCH for a secure collector. **VALIDATED on real RFC2833**: in-window digit suppressed from the
   agent (audit event still fired, redacted), audio froze to 0 frames while masked, both resumed after.
-- ☐ Opus over WS (low-bitrate WAN links)
+- ☑ Opus over WS (low-bitrate WAN links): `codec=opus` with `proto=native` (0.4.3)
 - ☑ App-level auth: full `Authorization` header (e.g. `Bearer <key>`, Deepgram `Token <key>`) via the
   `EARSHOT_AUTH` channel variable, sent verbatim on the WS handshake — validated live against OpenAI +
   Deepgram.
@@ -194,6 +194,6 @@ Legend: ☐ todo · ◐ in progress · ☑ done · ✗ considered, rejected
   service-loop transport, metrics, latency KPIs, and multi-stream fan-out. `openai`,
   `deepgram`, and `native` are live-validated on real SIP calls; the remaining adapters
   are implemented and mock/echo-tested (see the README status table).
-- **Next:** the ☐ items above, community-driven from the issue tracker — Opus, per-action
+- **Next:** the ☐ items above, community-driven from the issue tracker — per-action
   command scoping, `track=both` supervisor mix, and live-validation of the Gemini and
   ElevenLabs adapters.

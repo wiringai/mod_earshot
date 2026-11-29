@@ -224,6 +224,7 @@ int main(void)
     static const struct { es_proto_kind_t kind; es_codec_t codec; int wire, chan; const char *name; } P[] = {
         { ES_PROTO_NATIVE,     ES_CODEC_L16,  8000,  8000,  "native" },
         { ES_PROTO_NATIVE,     ES_CODEC_PCMU, 8000,  16000, "native, mu-law, resampled" },
+        { ES_PROTO_NATIVE,     ES_CODEC_OPUS, 16000, 16000, "native, opus" },   /* skipped without libopus */
         { ES_PROTO_TWILIO,     ES_CODEC_PCMU, 8000,  8000,  "twilio" },
         { ES_PROTO_OPENAI,     ES_CODEC_PCMU, 8000,  8000,  "openai" },
         { ES_PROTO_DEEPGRAM,   ES_CODEC_L16,  16000, 8000,  "deepgram" },
@@ -245,6 +246,7 @@ int main(void)
 
     for (k = 0; k < sizeof P / sizeof P[0]; k++) {
         es_proto_ctx_t *p = es_proto_create(P[k].kind, P[k].codec, P[k].wire, P[k].chan, "call", "uuid", NULL);
+        if (!p && P[k].codec == ES_CODEC_OPUS) { printf("  %-28s skipped: built without libopus\n", P[k].name); continue; }
         es_proto_set_setvar_allow(p, "lead_id,disposition");
         es_proto_set_cmd_policy(p, "XML", "/var/recordings", "tone_stream");
         es_proto_set_record_base(p, "/var/recordings");

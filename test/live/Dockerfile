@@ -9,7 +9,7 @@
 FROM drachtio/drachtio-freeswitch-mrf:latest
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake pkg-config libwebsockets-dev \
+      build-essential cmake pkg-config libwebsockets-dev libopus-dev \
       python3 python3-websockets procps gdb \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /usr/local/lib/libwebsockets* /usr/local/lib/pkgconfig/libwebsockets* \

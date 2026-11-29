@@ -6,6 +6,18 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 ## [Unreleased]
 
 ### Added
+- **The caller's wait, turn by turn.** A new `earshot::turn` event for each turn the agent
+  answers (`response-ms`, `speech-ms`, `at-ms`), and in the metrics: `response-max-at-ms`
+  (where in the stream the longest wait was), `overlaps` (the caller stopped while the agent
+  was still talking) and `waiting-ms` (a caller still waiting; on the final event, the wait
+  they hung up on). Needs `vad=on`, which by itself only measures.
+- `EARSHOT_COMPAT_OPTIONS`: earshot start options for a stream started with
+  `uuid_audio_stream`, whose syntax has no place for them (for example `vad=on metrics=10`).
+- **Opus on the WebSocket**: `codec=opus` with `proto=native` sends the caller's audio as one
+  Opus packet per binary message and plays Opus from the agent, for links where 64 kbit/s per
+  call is too much (measured: 7 to 16 kbit/s of audio). `rate=` 8000 to 48000, `opus_bitrate=`,
+  `opus_frame=20|40|60`. Needs libopus at build time; a build without it, another `proto=`, or
+  a rate Opus does not have is refused with an error. See docs/API.md, "Opus".
 - **docs/WHEN-TO-USE.md**: when Earshot is the right choice and when it is not, now that
   OpenAI and Pipecat (1.17) take SIP calls directly.
 - **A Prometheus exporter**, `tools/earshot_exporter.py`: one standard-library file that
@@ -58,6 +70,13 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 - `earshot::reconnected`, fired when a later connection completes.
 
 ### Changed (check your dialplans)
+- **`response-ms` and `response-ms-max` are measured differently, and read higher.** The wait
+  now runs from the caller's last sound (it ran from the detector's report of the stop,
+  `vad_silence_ms` later, so figures were short by about that much: 500 ms by default) to the
+  agent's first audible audio played into the call (it ended at any audio received, so an
+  agent that sends silence between answers read as answering at once). A stop with the agent
+  still talking is counted in `overlaps`, not as a turn. Alerts with thresholds on these
+  figures need a second look.
 - **`earshot::connected` fires when the agent's handshake completes**, as documented. It used
   to fire as soon as `start` returned, before any connection existed, so an unreachable agent
   produced `connected` followed by errors. It now fires once, on the first connection; an

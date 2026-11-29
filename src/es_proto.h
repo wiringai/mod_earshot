@@ -108,6 +108,11 @@ void            es_proto_destroy(es_proto_ctx_t *p);
  * (e.g. ElevenLabs ping->pong). Call once after es_ws_create, before es_ws_start. */
 void            es_proto_set_ws(es_proto_ctx_t *p, es_ws_t *ws);
 
+/* codec=opus (native only): the encoder's bitrate in bits per second (0 or less keeps
+ * libopus' own choice for the rate) and the audio per packet in ms (20, 40 or 60; 0 = 20).
+ * Call before any audio is sent. */
+void            es_proto_set_opus(es_proto_ctx_t *p, int bps, int frame_ms);
+
 /* Borrowed allowlist (must outlive the ctx) of variable names the `setvar` command may set;
  * NULL or empty means no variable is settable (fail closed). */
 void            es_proto_set_setvar_allow(es_proto_ctx_t *p, const char *csv);

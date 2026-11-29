@@ -64,7 +64,10 @@ caller experiences:
 
 - **time-to-first-audio**: stream start → first agent audio frame arrives, including
   connect, handshake and any queuing in front of the agent;
-- **per-turn response time**: caller stops → agent audio starts (needs `vad=on`);
+- **per-turn response time**: the caller's last sound → the agent's first audible audio played
+  into the call (needs `vad=on`, which by itself only measures: no barge-in, nothing sent to the
+  agent). Each turn raises `earshot::turn`; the longest, and where it was, are in the metrics.
+  Details in [API.md](API.md#the-callers-wait);
 - **WebSocket RTT**, frame counts, queue drops, reconnects.
 
 These are not a replacement for agent-side metrics; they are the other half. The
@@ -76,7 +79,7 @@ and drops need nothing else.
 
 | Agent | `vad=` | Barge-in | `metrics=` |
 |---|---|---|---|
-| pipecat, LiveKit Agents, any framework with its own VAD | off | agent sends `clear`/`flush` | on |
-| OpenAI Realtime, Deepgram Voice Agent, Vapi, ElevenLabs, Gemini Live | off | vendor signal, translated by the adapter | on |
+| pipecat, LiveKit Agents, any framework with its own VAD | off, or `vad=on` alone to measure the caller's wait | agent sends `clear`/`flush` | on |
+| OpenAI Realtime, Deepgram Voice Agent, Vapi, ElevenLabs, Gemini Live | off, or `vad=on` alone to measure the caller's wait | vendor signal, translated by the adapter | on |
 | Raw STT/LLM/TTS loop, Twilio-protocol server, prototype | `vad=on vad_notify=on` | `interruptible=speech barge_min_ms=…` | on |
 | Transcription or supervisor fork (`dir=in`) | `vad=on` if you want speech events | n/a | optional |

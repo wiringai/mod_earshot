@@ -22,9 +22,31 @@ if(EARSHOT_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-# Portable, dependency-free core (codec + protobuf + control-channel guards) shared by
-# the module and tests.
-set(EARSHOT_CORE_SOURCES src/es_codec.c src/es_pb.c src/es_cmdguard.c)
+# Portable core (codec + protobuf + control-channel guards + Opus) shared by the module and
+# tests. Nothing here needs FreeSWITCH.
+set(EARSHOT_CORE_SOURCES src/es_codec.c src/es_pb.c src/es_cmdguard.c src/es_opus.c src/es_turn.c)
+
+# Opus on the WebSocket (codec=opus) is built in when libopus is installed. Without it the
+# module still builds and refuses codec=opus with a message that says why.
+option(EARSHOT_OPUS "Build codec=opus (needs libopus)" ON)
+find_package(PkgConfig)
+if(EARSHOT_OPUS AND PkgConfig_FOUND)
+  pkg_check_modules(OPUS opus)
+endif()
+if(OPUS_FOUND)
+  message(STATUS "Earshot: codec=opus enabled (libopus ${OPUS_VERSION})")
+else()
+  message(STATUS "Earshot: codec=opus disabled (libopus-dev not found, or EARSHOT_OPUS=OFF)")
+endif()
+# Give a target that compiles src/es_opus.c what it needs.
+function(earshot_use_opus target)
+  if(OPUS_FOUND)
+    target_compile_definitions(${target} PRIVATE ES_HAVE_OPUS)
+    target_include_directories(${target} PRIVATE ${OPUS_INCLUDE_DIRS})
+    target_link_directories(${target} PRIVATE ${OPUS_LIBRARY_DIRS})
+    target_link_libraries(${target} PRIVATE ${OPUS_LIBRARIES})
+  endif()
+endfunction()
 
 # --- unit tests (no FreeSWITCH) --------------------------------------------
 if(EARSHOT_TESTS)
@@ -39,6 +61,17 @@ if(EARSHOT_TESTS)
   add_executable(test_cmdguard test/test_cmdguard.c src/es_cmdguard.c)
   add_test(NAME cmdguard COMMAND test_cmdguard)
 
+  # Opus: what goes out decodes to the same sound, at every rate and for any chunking of the
+  # input; damaged packets are refused. Without libopus it checks the refusals only.
+  add_executable(test_opus test/test_opus.c src/es_opus.c)
+  earshot_use_opus(test_opus)
+  target_link_libraries(test_opus PRIVATE m)
+  add_test(NAME opus COMMAND test_opus)
+
+  # The caller's wait for the agent, from a timeline of who was audible when.
+  add_executable(test_turn test/test_turn.c src/es_turn.c)
+  add_test(NAME turn COMMAND test_turn)
+
   add_executable(test_util test/test_util.c)
   add_test(NAME util COMMAND test_util)
 
@@ -49,10 +82,11 @@ if(EARSHOT_TESTS)
   add_executable(test_command_dispatch
     test/test_command_dispatch.c
     test/support/command_dispatch_stubs.c
-    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c)
+    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c src/es_opus.c)
   target_include_directories(test_command_dispatch PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  earshot_use_opus(test_command_dispatch)
   add_test(NAME command_dispatch COMMAND test_command_dispatch)
 
   # Inbound agent audio of any frame size reaches the sink whole (native/deepgram binary,
@@ -60,10 +94,11 @@ if(EARSHOT_TESTS)
   add_executable(test_proto_audio
     test/test_proto_audio.c
     test/support/command_dispatch_stubs.c
-    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c)
+    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c src/es_opus.c)
   target_include_directories(test_proto_audio PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  earshot_use_opus(test_proto_audio)
   add_test(NAME proto_audio COMMAND test_proto_audio)
 
   # What each vendor adapter sends and how it reads the vendor's replies (Twilio sequence
@@ -71,10 +106,11 @@ if(EARSHOT_TESTS)
   add_executable(test_adapters
     test/test_adapters.c
     test/support/command_dispatch_stubs.c
-    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c)
+    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c src/es_opus.c)
   target_include_directories(test_adapters PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  earshot_use_opus(test_adapters)
   add_test(NAME adapters COMMAND test_adapters)
 
   # Damaged and hostile agent messages into every adapter: no crash, no read or write out of
@@ -82,10 +118,11 @@ if(EARSHOT_TESTS)
   add_executable(test_fuzz
     test/test_fuzz.c
     test/support/command_dispatch_stubs.c
-    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c)
+    src/es_proto.c src/es_cmdguard.c src/es_codec.c src/es_pb.c src/es_opus.c)
   target_include_directories(test_fuzz PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/test/support
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  earshot_use_opus(test_fuzz)
   add_test(NAME fuzz COMMAND test_fuzz)
 
   # The WebSocket transport on a context with one stream and no traffic: teardown and
@@ -160,6 +197,7 @@ if(FS_FOUND)
   # FreeSWITCH built from source lives under its own prefix (/usr/local/freeswitch/lib)
   target_link_directories(mod_earshot PRIVATE ${FS_LIBRARY_DIRS} ${LWS_LIBRARY_DIRS})
   target_link_libraries(mod_earshot PRIVATE ${FS_LIBRARIES} ${LWS_LIBRARIES})
+  earshot_use_opus(mod_earshot)
   install(TARGETS mod_earshot LIBRARY DESTINATION "${FS_MOD_DIR}")
   message(STATUS "Earshot: building mod_earshot (FreeSWITCH found)")
 

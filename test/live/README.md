@@ -39,6 +39,8 @@ libwebsockets (4.1.6 on Debian 12).
 | `compat` | The mod_audio_stream dialect both ways: played by the module, or written to files and announced with `mod_audio_stream::play` as the community module does, then played over the event socket |
 | `hostile` | A hostile or broken agent, into each of the ten adapters, twice: 400 damaged vendor messages and noise, messages of 1 to 5 MB, JSON nested 100,000 deep, 20,000 frames at once, ten minutes of audio in a burst. FreeSWITCH, the call and the stream must survive, the stream must still work, and memory must not keep growing |
 | `exporter` | The Prometheus exporter against real calls: series present at zero, a stream counted while up and when closed, its frame counter equal to the module's own, an unreachable agent counted as errors, nothing left open |
+| `opus` | `codec=opus`: the agent's own Opus library decodes every packet, bitrate and packet length are as asked, an agent answering in Opus is heard, starts that cannot work are refused |
+| `turns` | The caller's wait per turn against an agent that answers after known delays: the figures match, the agent's silence is not an answer, talking over the caller is not a turn, and `EARSHOT_COMPAT_OPTIONS` turns it on for `uuid_audio_stream` |
 | `app` | The dialplan application, not only the API |
 | `pause_fanout` | `pause` and `resume`, and two streams on one call |
 | `verb_race` | 60 rounds of operator commands and caller digits racing a stop or a hangup |

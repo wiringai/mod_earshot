@@ -14,6 +14,7 @@ Exit status: 0 when every check passed, 1 otherwise, 2 when the rig is not usabl
 """
 import argparse
 import asyncio
+import ctypes
 import audioop
 import base64
 import hashlib
@@ -45,7 +46,7 @@ AGENT_HZ = 440
 EVENTS = ("CHANNEL_HANGUP_COMPLETE CUSTOM earshot::connected earshot::reconnected "
           "earshot::disconnected earshot::error earshot::metrics earshot::ready "
           "earshot::command earshot::dtmf mod_audio_stream::play mod_audio_stream::connect "
-          "mod_audio_stream::disconnect")
+          "mod_audio_stream::disconnect earshot::turn earshot::speech_started earshot::speech_stopped")
 
 
 # ----------------------------------------------------------------------------
@@ -194,6 +195,8 @@ class Conn:
         self.frames = 0
         self.frame_times = []
         self.pcm = bytearray()   # caller audio, decoded to 16-bit
+        self.raw = []            # on an /opus path: the binary messages as they came
+        self.spoke = asyncio.Event()   # set by a behaviour that has said all it had to say
         self.close_code = None
         self.closed_at = None
         self.closed = asyncio.Event()
@@ -252,7 +255,10 @@ class Agent:
                 if isinstance(msg, (bytes, bytearray)):
                     conn.frames += 1
                     conn.frame_times.append(now)
-                    conn.pcm += audioop.ulaw2lin(bytes(msg), 2)
+                    if path.startswith(("/opus", "/raw")):
+                        conn.raw.append(bytes(msg))
+                    else:
+                        conn.pcm += audioop.ulaw2lin(bytes(msg), 2)
                     continue
                 try:
                     obj = json.loads(msg)
@@ -300,6 +306,61 @@ async def speak(conn, ms=2000, hz=AGENT_HZ, realtime=True):
                 await asyncio.sleep(max(0.0, t0 + (i + 1) * 0.02 - 0.1 - time.monotonic()))
     except websockets.ConnectionClosed:
         pass
+
+
+class Opus:
+    """libopus through ctypes: what an agent's own Opus library would do."""
+    _lib = None
+
+    @classmethod
+    def lib(cls):
+        if cls._lib is None:
+            import ctypes.util
+            L = ctypes.CDLL(ctypes.util.find_library("opus") or "libopus.so.0")
+            vp, ci, pi = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)
+            L.opus_encoder_create.restype, L.opus_encoder_create.argtypes = vp, [ci, ci, ci, pi]
+            L.opus_decoder_create.restype, L.opus_decoder_create.argtypes = vp, [ci, ci, pi]
+            L.opus_encode.restype, L.opus_encode.argtypes = ci, [vp, ctypes.c_char_p, ci, ctypes.c_char_p, ci]
+            L.opus_decode.restype, L.opus_decode.argtypes = ci, [vp, ctypes.c_char_p, ci, ctypes.c_char_p, ci, ci]
+            L.opus_encoder_destroy.argtypes = L.opus_decoder_destroy.argtypes = [vp]
+            cls._lib = L
+        return cls._lib
+
+    def __init__(self, rate):
+        err = ctypes.c_int(0)
+        self.rate = rate
+        self.enc = self.lib().opus_encoder_create(rate, 1, 2048, ctypes.byref(err))   # 2048 = VOIP
+        self.dec = self.lib().opus_decoder_create(rate, 1, ctypes.byref(err))
+
+    def encode(self, pcm):
+        """One packet from 16-bit samples that make a legal frame length (20, 40 or 60 ms)."""
+        out = ctypes.create_string_buffer(1500)
+        n = self.lib().opus_encode(self.enc, pcm, len(pcm) // 2, out, 1500)
+        return out.raw[:n] if n > 0 else b""
+
+    def decode(self, packet):
+        """16-bit samples at this object's rate, or None for a packet libopus refuses."""
+        out = ctypes.create_string_buffer(5760 * 2)
+        n = self.lib().opus_decode(self.dec, packet, len(packet), out, 5760, 0)
+        return out.raw[:n * 2] if n > 0 else None
+
+    def close(self):
+        self.lib().opus_encoder_destroy(self.enc)
+        self.lib().opus_decoder_destroy(self.dec)
+
+
+async def speak_opus(conn, ms=2500, hz=None, rate=16000, frame_ms=20):
+    """The agent talks in Opus: a tone encoded at `rate`, one packet of `frame_ms` per message."""
+    codec, phase, t0 = Opus(rate), 0, time.monotonic()
+    try:
+        for i in range(ms // frame_ms):
+            pcm, phase = tone(hz or AGENT_HZ, frame_ms, rate=rate, phase=phase)
+            await conn.ws.send(codec.encode(pcm))
+            await asyncio.sleep(max(0.0, t0 + (i + 1) * frame_ms / 1000 - 0.1 - time.monotonic()))
+    except websockets.ConnectionClosed:
+        pass
+    finally:
+        codec.close()
 
 
 async def blackhole(reader, writer):
@@ -394,15 +455,17 @@ class Rig:
     def note(self, text):
         print(f"       {text}", flush=True)
 
-    async def call(self, dest="park", record=False):
-        """Place a call to ourselves. Returns (calling leg, called leg, recording path)."""
+    async def call(self, dest="park", record=False, play=None):
+        """Place a call to ourselves. Returns (calling leg, called leg, recording path).
+
+        The calling leg plays a steady tone, or the sound file `play`."""
         self.seq += 1
         a = str(uuid.uuid4())
         cid = f"7{self.seq:06d}"
         rec = f"/tmp/rig-{cid}.wav" if record else None
         vars_ = f"origination_uuid={a},origination_caller_id_number={cid},RECORD_READ_ONLY=true"
-        r = await self.esl.api(f"originate {{{vars_}}}sofia/drachtio_mrf/{dest}@{self.ip}:5080 "
-                               f"&playback(tone_stream://%(60000,0,{CALLER_HZ});loops=-1)")
+        sound = play or f"tone_stream://%(60000,0,{CALLER_HZ});loops=-1"
+        r = await self.esl.api(f"originate {{{vars_}}}sofia/drachtio_mrf/{dest}@{self.ip}:5080 &playback({sound})")
         if not r.startswith("+OK"):
             raise RuntimeError(f"originate failed: {r}")
         b = None
@@ -455,10 +518,12 @@ def heard_agent(rec, total=False):
     """Longest stretch, in ms, of the agent's tone in what the calling leg received
     (with total=True: all of it, however many stretches it came in).
 
-    One 100 ms window that is not tone, between two that are, does not end the stretch (and
-    is not counted). On this rig the calling leg's recording has a single 40 ms hole in about
-    half of all calls, also when FreeSWITCH plays a tone of its own with no stream at all
-    (45 of 80 control calls): it belongs to the self-call, not to what is under test.
+    Judged in 20 ms steps. One hole of up to 60 ms, with tone on both sides, does not end the
+    stretch (and is not counted). On this rig the calling leg's recording has a single 40 ms
+    hole in about half of all calls, also when FreeSWITCH plays a tone of its own with no
+    stream at all (45 of 80 control calls): it belongs to the self-call, not to what is under
+    test. (Judged in 100 ms windows, as this once was, a hole that straddled two windows cut
+    the stretch in two while the module's own counters showed every frame played.)
     """
     try:
         w = wave.open(rec, "rb")
@@ -467,16 +532,34 @@ def heard_agent(rec, total=False):
         w.close()
     except (OSError, wave.Error, EOFError):
         return -1
-    step = rate // 10 * 2
-    is_tone = [abs(dominant_hz(pcm[i:i + step], rate) - AGENT_HZ) < 25 for i in range(0, len(pcm) - step + 1, step)]
-    best = run = 0
-    for i, hit in enumerate(is_tone):
-        if hit:
-            run += 100
-        elif not (run and i + 1 < len(is_tone) and is_tone[i + 1] and is_tone[i - 1]):
-            run = 0
+    step = rate // 50
+    is_tone = []
+    for i in range(0, len(pcm) // 2 - step + 1, step):
+        seg = [int.from_bytes(pcm[2 * k:2 * k + 2], "little", signed=True) for k in range(i, i + step)]
+        if audioop.rms(pcm[2 * i:2 * (i + step)], 2) < 300:
+            is_tone.append(False)
+            continue
+        crossings = sum(1 for x, y in zip(seg, seg[1:]) if (x >= 0) != (y >= 0))
+        is_tone.append(abs(crossings * rate / (2.0 * step) - AGENT_HZ) < 60)   # 20 ms resolves about 25 Hz
+    if total:
+        return 20 * sum(is_tone)
+    best = run = i = 0
+    bridged = False
+    while i < len(is_tone):
+        if is_tone[i]:
+            run += 20
+            i += 1
+        else:
+            gap = 0
+            while i + gap < len(is_tone) and not is_tone[i + gap]:
+                gap += 1
+            if run and not bridged and gap <= 3 and i + gap < len(is_tone):
+                bridged = True                  # the one hole the self-call makes
+            else:
+                run = 0
+            i += gap
         best = max(best, run)
-    return 100 * sum(is_tone) if total else best
+    return best
 
 
 # ----------------------------------------------------------------------------
@@ -1414,6 +1497,266 @@ async def s_exporter(rig):
 
 
 
+async def s_opus(rig):
+    """codec=opus on a real call: the agent decodes what it gets and is heard when it answers
+    in Opus, at a fraction of the bytes; starts that cannot work are refused."""
+    agent, esl = rig.agent, rig.esl
+
+    async def junk_then_speak(conn):
+        rnd = random.Random(7)
+        for _ in range(2000):                      # not Opus at all, then the real thing
+            await conn.ws.send(bytes(rnd.getrandbits(8) for _ in range(rnd.randint(1, 300))))
+        # Some of that is, by chance, a decodable packet, and is queued to play like any
+        # other audio. The agent discards it the way it would on a barge-in.
+        await conn.ws.send(json.dumps({"type": "clear"}))
+        conn.junk_secs = time.monotonic() - conn.opened   # sending waits for the module to read
+        await asyncio.sleep(0.3)
+        await speak_opus(conn, 2500, rate=48000, frame_ms=60)
+        conn.spoke.set()
+
+    agent.on("/opus16", lambda c: speak_opus(c, 2500, rate=16000))
+    agent.on("/opus8", junk_then_speak)
+
+    # wideband wire on a narrowband call, bitrate set by the operator
+    a, b, rec = await rig.call(record=True)
+    r = await esl.api(f"earshot {b} start {url('/opus16')} codec=opus rate=16000 opus_bitrate=16000")
+    rig.check("a start with codec=opus is accepted", r.startswith("+OK"), r)
+    conn = await agent.wait_conn("/opus16")
+    if not rig.check("the agent receives a WebSocket connection", conn is not None):
+        return await rig.settle()
+    await asyncio.sleep(3.4)
+    secs = max(time.monotonic() - conn.opened, 0.1)
+    packets = list(conn.raw)
+    fps = len(packets) / secs
+    rig.check("the agent receives about 50 packets a second", 42 <= fps <= 58, f"{fps:.1f} a second")
+    dec, pcm, bad, odd = Opus(16000), bytearray(), 0, 0
+    for p in packets:
+        out = dec.decode(p)
+        if out is None:
+            bad += 1
+        else:
+            odd += len(out) != 640
+            pcm += out
+    dec.close()
+    rig.check("every packet is Opus the agent's own library decodes, 20 ms each", packets and bad == 0 and odd == 0,
+              f"{len(packets)} packets, {bad} refused, {odd} of another length")
+    hz = dominant_hz(bytes(pcm[-32000:]), 16000)
+    rig.check(f"decoded, it is the caller's {CALLER_HZ} Hz tone", abs(hz - CALLER_HZ) < 20, f"{hz:.0f} Hz")
+    kbps = sum(len(p) for p in packets) * 8 / secs / 1000
+    rig.check("the caller's audio takes about the 16 kbit/s asked for (G.711 takes 64)", 8 <= kbps <= 20,
+              f"{kbps:.1f} kbit/s")
+    rig.note(f"caller audio as Opus at 16 kHz: {kbps:.1f} kbit/s, against 64 for G.711")
+    before_stop = await esl.api(f"earshot {b} metrics")
+    r = await esl.api(f"earshot {b} stop")
+    await conn.wait_closed(3)
+    rig.check("stop closes it normally", r.startswith("+OK") and conn.close_code == 1000, f"{r} {conn.close_code}")
+    await esl.api(f"uuid_record {a} stop {rec}")
+    ms = heard_agent(rec)
+    rig.check("the caller heard the agent's Opus for about 2.5 s", 2000 <= ms <= 3000,
+              f"{ms} ms in one stretch, {heard_agent(rec, total=True)} ms in all; {before_stop.strip()}")
+    await rig.hangup(a)
+
+    # default bitrate at 8 kHz; the agent sends junk, then 60 ms packets encoded at 48 kHz
+    a, b, rec = await rig.call(record=True)
+    r = await esl.api(f"earshot {b} start {url('/opus8')} codec=opus opus_frame=60")
+    conn = await agent.wait_conn("/opus8")
+    if not rig.check("a second stream, at 8 kHz with the default bitrate, connects", r.startswith("+OK") and conn is not None, r):
+        return await rig.settle()
+    try:                                           # until the agent has said everything, however
+        await asyncio.wait_for(conn.spoke.wait(), 30)   # long the module took to read the junk
+    except asyncio.TimeoutError:
+        pass
+    await asyncio.sleep(0.8)
+    secs = max(time.monotonic() - conn.opened, 0.1)
+    kbps = sum(len(p) for p in conn.raw) * 8 / secs / 1000
+    rig.check("at 8 kHz the default is under 16 kbit/s", 5 <= kbps <= 16, f"{kbps:.1f} kbit/s")
+    rig.note(f"caller audio as Opus at 8 kHz, default bitrate: {kbps:.1f} kbit/s")
+    pps = len(conn.raw) / secs
+    dec, lens = Opus(8000), set()
+    for p in conn.raw:
+        out = dec.decode(p)
+        lens.add(len(out) // 16 if out else -1)
+    dec.close()
+    rig.check("with opus_frame=60 the packets carry 60 ms each, about 17 a second", lens == {60} and 14 <= pps <= 19,
+              f"{sorted(lens)} ms, {pps:.1f} a second")
+    st = await esl.api(f"earshot {b} status")
+    rig.check("the stream survived 2000 messages that are not Opus", '"ws_connected":1' in st, st)
+    await esl.api(f"earshot {b} stop")
+    await esl.api(f"uuid_record {a} stop {rec}")
+    ms = heard_agent(rec)
+    rig.check("the caller then heard an agent that encodes at 48 kHz in 60 ms packets", 2000 <= ms <= 3000,
+              f"{ms} ms; the junk took {getattr(conn, 'junk_secs', -1):.2f} s to send, the agent "
+              f"{'finished' if conn.spoke.is_set() else 'did not finish'}")
+
+    # starts that cannot work say so, and leave nothing behind
+    r = await esl.api(f"earshot {b} start {url('/opusno')} codec=opus proto=deepgram")
+    rig.check("codec=opus with a vendor protocol is refused", r.startswith("-ERR") and "native" in r, r)
+    r = await esl.api(f"earshot {b} start {url('/opusno')} codec=opus opus_frame=30")
+    rig.check("a packet length other than 20, 40 or 60 ms is refused", r.startswith("-ERR") and "opus_frame" in r, r)
+    r = await esl.api(f"earshot {b} start {url('/opusno')} codec=opus rate=11025")
+    rig.check("codec=opus at a rate Opus does not have is refused", r.startswith("-ERR") and "rate" in r, r)
+    r = await esl.api(f"earshot {b} status")
+    rig.check("neither refusal left a stream on the call", r.startswith("-ERR"), r)
+    rig.check("and no connection was opened for them", await agent.wait_conn("/opusno", timeout=0.5) is None)
+    await rig.settle()
+
+
+def bursts_wav(path, bursts, tail=8.0, lead=2.5, on=1.5, off=4.0):
+    """A caller who speaks in bursts: `lead` s of silence, then `bursts` times a tone of `on` s
+    followed by `off` s of silence, then `tail` s more silence."""
+    pcm = bytearray(b"\0\0" * int(8000 * lead))
+    for _ in range(bursts):
+        pcm += tone(CALLER_HZ, int(on * 1000))[0] + b"\0\0" * int(8000 * off)
+    pcm += b"\0\0" * int(8000 * tail)
+    w = wave.open(path, "wb")
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+    w.writeframes(bytes(pcm))
+    w.close()
+
+
+def answering_agent(delays, pad_silence=True, always_talk=False, l16=False):
+    """An agent that hears each burst of the caller end and starts a one-second answer
+    `delays[i]` seconds later (no answer once the list is used up). Between answers it sends
+    silence, as many speech services do, unless pad_silence is off. With always_talk it
+    never stops talking. With l16 it speaks the mod_audio_stream dialect."""
+    async def behave(conn):
+        conn.turn_ends, conn.replies = [], []
+        seen = k = speak_left = i = phase = 0
+        in_tone, reply_at, t0 = False, None, time.monotonic()
+        try:
+            while True:
+                src = b"".join(conn.raw) if l16 else conn.pcm
+                while seen + 320 <= len(src):
+                    loud = audioop.rms(bytes(src[seen:seen + 320]), 2) > 1000
+                    seen += 320
+                    if loud:
+                        in_tone = True
+                    elif in_tone:
+                        in_tone = False
+                        conn.turn_ends.append(time.monotonic())
+                        if k < len(delays):
+                            reply_at, k = time.monotonic() + delays[k], k + 1
+                now = time.monotonic()
+                if reply_at and now >= reply_at:
+                    reply_at, speak_left = None, 50
+                    conn.replies.append(now)
+                if speak_left or always_talk:
+                    pcm, phase = tone(AGENT_HZ, 20, phase=phase)
+                    speak_left = max(0, speak_left - 1)
+                else:
+                    pcm = b"\0\0" * 160 if pad_silence else None
+                if pcm is not None:
+                    if l16:
+                        await conn.ws.send(json.dumps({"type": "streamAudio", "data": {
+                            "audioDataType": "raw", "sampleRate": 8000, "audioData": base64.b64encode(pcm).decode()}}))
+                    else:
+                        await conn.ws.send(audioop.lin2ulaw(pcm, 2))
+                i += 1
+                await asyncio.sleep(max(0.0, t0 + i * 0.02 - time.monotonic()))
+        except websockets.ConnectionClosed:
+            pass
+    return behave
+
+
+async def s_turns(rig):
+    """How long the caller waited for the agent, turn by turn: the figures match what the
+    agent did, silence is not an answer, talking over the caller is not a turn."""
+    agent, esl = rig.agent, rig.esl
+    delays = [0.7, 1.8, 0.3]                       # the third is inside the speech detector's own delay
+    bursts_wav("/tmp/rig-bursts4.wav", 4)
+    bursts_wav("/tmp/rig-bursts2.wav", 2, tail=3.0)
+    vad = "vad=on vad_mode=-1"                     # the energy detector: the caller here is a tone
+
+    # 1. three answered turns and one the agent never answers; the agent pads with silence
+    agent.on("/turns", answering_agent(delays))
+    a, b, _ = await rig.call(play="/tmp/rig-bursts4.wav")
+    m = esl.mark()
+    r = await esl.api(f"earshot {b} start {url('/turns')} {vad} metrics=1")
+    conn = await agent.wait_conn("/turns")
+    if not rig.check("a stream with the speech detector on starts", r.startswith("+OK") and conn is not None, r):
+        return await rig.settle()
+    await asyncio.sleep(2.5 + 3 * 5.5 + 1.5 + 3.0)      # three turns, the fourth burst, three seconds of waiting
+    turns = esl.find(m, "earshot::turn", **{"Unique-ID": b})
+    got = [int(e.get("response-ms", -1)) for e in turns]
+    rig.check("one earshot::turn event per answered turn, numbered in order",
+              [e.get("turn") for e in turns] == ["1", "2", "3"], str([e.get("turn") for e in turns]))
+    rig.note(f"agent answered {[int(d * 1000) for d in delays]} ms after it heard the caller stop; "
+             f"the module measured {got} ms")
+    for n, (d, ms) in enumerate(zip(delays, got), 1):
+        rig.check(f"turn {n}: the wait measured is the agent's delay of {int(d * 1000)} ms (within -100/+250)",
+                  d * 1000 - 100 <= ms <= d * 1000 + 250, f"{ms} ms")
+    sp = [int(e.get("speech-ms", -1)) for e in turns]
+    rig.check("each event says how long the caller spoke (1.5 s)", sp and all(1250 <= x <= 1750 for x in sp), str(sp))
+    at = [int(e.get("at-ms", -1)) for e in turns]
+    rig.check("and where in the stream the caller stopped, about 5.5 s apart",
+              len(at) == 3 and all(5200 <= y - x <= 5800 for x, y in zip(at, at[1:])), str(at))
+    j = json.loads(await esl.api(f"earshot {b} metrics"))
+    rig.check("metrics: three turns, the last and the longest wait",
+              j.get("turns") == 3 and j.get("response_ms") == got[-1] and j.get("response_ms_max") == max(got), str(j))
+    rig.check("metrics: where the longest wait was", len(at) == 3 and j.get("response_max_at_ms") == at[1],
+              f"{j.get('response_max_at_ms')} against {at}")
+    rig.check("metrics: the caller has now waited about 3 s for an answer that is not coming",
+              2400 <= j.get("waiting_ms", 0) <= 4200, str(j.get("waiting_ms")))
+    rig.check("the agent's silence between answers was never taken for an answer", j.get("overlaps") == 0 and min(got) >= 200,
+              f"overlaps {j.get('overlaps')}, shortest {min(got) if got else None} ms")
+    ev = esl.find(m, "earshot::speech_stopped", **{"Unique-ID": b})
+    rig.check("speech_stopped fired once per burst", len(ev) == 4, f"{len(ev)}")
+    m2 = esl.mark()
+    await esl.api(f"earshot {b} stop")
+    fin = await esl.wait(m2, "earshot::metrics", timeout=3, final="true", **{"Unique-ID": b})
+    rig.check("the final metrics event carries the wait the caller gave up on",
+              len(fin) == 1 and int(fin[0].get("waiting-ms", 0)) >= 2400 and fin[0].get("turns") == "3"
+              and fin[0].get("response-ms-max") == str(max(got)),
+              str({k: v for k, v in (fin[0] if fin else {}).items() if k in ("waiting-ms", "turns", "response-ms-max")}))
+    await rig.hangup(a)
+
+    # 2. an agent that never stops talking: the caller's stops are overlaps, not turns
+    agent.on("/talkover", answering_agent([], always_talk=True))
+    a, b, _ = await rig.call(play="/tmp/rig-bursts2.wav")
+    r = await esl.api(f"earshot {b} start {url('/talkover')} {vad}")
+    await asyncio.sleep(2.5 + 2 * 5.5 + 1.0)
+    j = json.loads(await esl.api(f"earshot {b} metrics"))
+    rig.check("an agent talking over the caller: no turn is measured, two overlaps are counted",
+              j.get("turns") == 0 and j.get("overlaps") == 2 and j.get("waiting_ms") == 0,
+              str({k: j.get(k) for k in ("turns", "overlaps", "waiting_ms", "speech_starts")}))
+    await rig.hangup(a)
+
+    # 3. without the detector nothing is measured, and nothing is invented
+    agent.on("/noturns", answering_agent([0.5, 0.5], pad_silence=False))
+    a, b, _ = await rig.call(play="/tmp/rig-bursts2.wav")
+    m = esl.mark()
+    await esl.api(f"earshot {b} start {url('/noturns')}")
+    await asyncio.sleep(2.5 + 2 * 5.5)
+    j = json.loads(await esl.api(f"earshot {b} metrics"))
+    rig.check("without vad=on there are no turns, no events and no waits",
+              j.get("turns") == 0 and j.get("response_ms_max") == 0 and j.get("waiting_ms") == 0
+              and not esl.find(m, "earshot::turn"), str({k: j.get(k) for k in ("turns", "response_ms_max", "waiting_ms")}))
+    await rig.hangup(a)
+
+    # 4. the mod_audio_stream dialect: options arrive in a channel variable
+    agent.on("/rawturns", answering_agent([1.0, 1.0], pad_silence=False, l16=True))
+    a, b, _ = await rig.call(play="/tmp/rig-bursts2.wav")
+    m = esl.mark()
+    await esl.api(f"uuid_setvar {b} EARSHOT_COMPAT_OPTIONS {vad} metrics=1 rate=48000 codec=pcmu")
+    r = await esl.api(f"uuid_audio_stream {b} start {url('/rawturns')} mono 8k")
+    conn = await agent.wait_conn("/rawturns")
+    if rig.check("uuid_audio_stream starts with EARSHOT_COMPAT_OPTIONS set", r.startswith("+OK") and conn is not None, r):
+        await asyncio.sleep(2.5 + 2 * 5.5 + 1.5)
+        sizes = {len(x) for x in conn.raw}
+        rig.check("what the dialect fixes is not changed by the variable (still 16-bit audio at 8 kHz)", sizes == {320}, str(sorted(sizes)[:5]))
+        turns = esl.find(m, "earshot::turn", **{"Unique-ID": b})
+        got = [int(e.get("response-ms", -1)) for e in turns]
+        rig.check("its options took effect: two turns of about a second each are measured",
+                  len(got) == 2 and all(900 <= x <= 1250 for x in got), str(got))
+        m2 = esl.mark()
+        await esl.api(f"uuid_audio_stream {b} stop")
+        fin = await esl.wait(m2, "earshot::metrics", timeout=3, final="true", **{"Unique-ID": b})
+        rig.check("and the final metrics event has the longest wait, which is what a controller reads",
+                  len(fin) == 1 and got and fin[0].get("response-ms-max") == str(max(got)) and fin[0].get("turns") == "2",
+                  str({k: v for k, v in (fin[0] if fin else {}).items() if k in ("turns", "response-ms-max")}))
+    await rig.settle()
+
+
 async def s_app(rig):
     """The stream started from the dialplan application instead of the API."""
     esl, agent = rig.esl, rig.agent
@@ -1554,7 +1897,7 @@ async def s_unload(rig):
 SCENARIOS = [
     ("basic", s_basic), ("hangup", s_hangup), ("stop_mid_playback", s_stop_mid_playback),
     ("commands", s_commands), ("unreachable", s_unreachable), ("reconnect", s_reconnect),
-    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("compat", s_compat), ("hostile", s_hostile), ("exporter", s_exporter), ("app", s_app), ("pause_fanout", s_pause_fanout),
+    ("liveness", s_liveness), ("twilio", s_twilio), ("adapters", s_adapters), ("compat", s_compat), ("hostile", s_hostile), ("exporter", s_exporter), ("opus", s_opus), ("turns", s_turns), ("app", s_app), ("pause_fanout", s_pause_fanout),
     ("verb_race", s_verb_race), ("agent_race", s_agent_race), ("churn", s_churn), ("unload", s_unload),
 ]
 
