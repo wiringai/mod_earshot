@@ -5,6 +5,19 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 
 ## [Unreleased]
 
+## [0.4.4] — 2026-11-29
+
+### Fixed
+- **The caller's wait is measured for agents that play a background sound.** An agent that
+  mixes an ambience under everything it sends never falls silent, and 0.4.3 took any audio
+  above -40 dBFS for the agent speaking: on such calls every time the caller stopped was
+  counted as an overlap and no turn was measured (`turns=0`). Found on the first fleet
+  calls with `vad=on`, where the agent's office ambience sat around -45 dBFS. The module now
+  tracks the level the agent's audio rests at and counts as speech only audio about 15 dB
+  above it, sustained for 100 ms. On two recorded calls of that agent: three turns each and
+  no overlaps, where 0.4.3 reported none and three. For an agent that sends true silence
+  the figures are unchanged. See docs/API.md, "The caller's wait", for the two limits.
+
 ## [0.4.3] — 2026-11-29
 
 ### Added

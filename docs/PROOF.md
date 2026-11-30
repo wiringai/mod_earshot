@@ -6,7 +6,7 @@ with Docker and nothing else: no carrier, no vendor keys, no SignalWire token.
 
 | Question | Test | Result |
 |---|---|---|
-| Does it work on a real call? | `test/live/run.sh`: 20 scenarios of real calls on a real FreeSWITCH | 317 of 317 checks pass |
+| Does it work on a real call? | `test/live/run.sh`: 20 scenarios of real calls on a real FreeSWITCH | 320 of 320 checks pass |
 | Can a broken or hostile agent crash FreeSWITCH? | `test/live/run.sh hostile`, and the `fuzz` unit test under sanitizers | no: see below |
 | What does it cost per call? | `test/live/load.sh` | about 0.2 to 0.35 MB of memory and no thread; 300 streaming calls at once with no audio lost |
 | Does it leak or corrupt memory? | `test/live/run.sh --asan`; the unit suite with AddressSanitizer and UBSan | no errors; see below for the one known leak, which is libwebsockets' |
@@ -89,7 +89,9 @@ The difference is the path the audio takes each way. The third turn is answered 
 speech detector reports the caller's stop (500 ms), and is still measured. The same scenario
 checks that a fourth burst the agent never answers shows as a caller left waiting, that an agent
 talking over the caller is counted as an overlap and not as a turn, and that nothing is reported
-when the detector is off. The caller here is a tone, detected by energy; how well the detector
+when the detector is off, and that an agent with a noise under everything it sends (and
+louder bursts in the noise) is measured the same: 700 and 1,800 ms came out as 721 and 1,799 ms,
+with no overlap counted. The caller here is a tone, detected by energy; how well the detector
 finds the end of real speech on a noisy line is not what this measures.
 
 ## Memory safety

@@ -24,6 +24,37 @@ static void frames(int from, int to, int a0, int a1)
     }
 }
 
+/* A block of noise at about the RMS level asked for (a fixed sequence: the same every run). */
+static uint32_t seed = 12345;
+static void fill(int16_t *pcm, size_t n, int rms)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        seed = seed * 1103515245u + 12345u;
+        /* uniform in [-1, 1) has an RMS of 0.577 */
+        pcm[i] = (int16_t) (((double) ((seed >> 8) & 0xffff) / 32768.0 - 1.0) * rms * 1.732);
+    }
+}
+
+/* play 20 ms frames of 8 kHz audio from `from` up to `to`: a background at RMS `bg` (0 = true
+ * silence) all the way, the agent speaking over it in [a0, a1) with a 60 ms gap between
+ * words, and, when `noises`, a 60 ms burst eight times the background every 700 ms outside
+ * the speech */
+static void audio(int from, int to, int bg, int a0, int a1, int noises)
+{
+    int ms;
+    for (ms = from; ms < to; ms += 20) {
+        int16_t pcm[160];
+        es_turn_result_t r;
+        int speaking = ms >= a0 && ms < a1 && (ms - a0) % 400 < 340;
+        int level = bg;
+        if (speaking) level = 4000;
+        else if (noises && ms % 700 < 60) level = bg * 8;
+        if (level) fill(pcm, 160, level); else memset(pcm, 0, sizeof pcm);
+        if (es_turn_agent_pcm(&t, MS(ms), pcm, 160, 8000, &r)) { last = r; measured++; }
+    }
+}
+
 int main(void)
 {
     /* The detector reports a stop 500 ms late; the module moves it back before calling. */
@@ -133,14 +164,95 @@ int main(void)
     es_turn_caller_stopped(&t, MS(1000));
     CHECK(es_turn_agent_frame(&t, MS(2000), 1, NULL) == 1, "a result with nowhere to put it");
 
-    {   /* what counts as audible */
-        int16_t z[160], q[160], s[160];
+    {   /* the level of a block */
+        int16_t z[160], s[160];
         size_t i;
         memset(z, 0, sizeof z);
-        for (i = 0; i < 160; i++) { q[i] = (int16_t) (i % 2 ? 8 : -8); s[i] = 0; }
-        s[80] = -2000;
-        CHECK(!es_turn_audible(z, 160) && !es_turn_audible(q, 160) && es_turn_audible(s, 160), "audible");
-        CHECK(!es_turn_audible(NULL, 160) && !es_turn_audible(s, 0), "audible: nothing to look at");
+        for (i = 0; i < 160; i++) s[i] = (int16_t) (i % 2 ? 1000 : -1000);
+        CHECK(es_turn_level(z, 160) == 0.0 && es_turn_level(s, 160) > 999.0 && es_turn_level(s, 160) < 1001.0, "level");
+        CHECK(es_turn_level(NULL, 160) == 0.0 && es_turn_level(s, 0) == 0.0, "level: nothing to look at");
+    }
+
+    /* ---- from the audio itself: speech against silence and against a background ---- */
+
+    /* 10. an agent that sends true silence between answers, as before */
+    es_turn_init(&t); measured = 0;
+    audio(0, 5200, 0, -1, -1, 0);
+    es_turn_caller_started(&t, MS(3000));
+    es_turn_caller_stopped(&t, MS(5000));
+    audio(5200, 8000, 0, 5900, 8000, 0);
+    CHECK(measured == 1 && last.response_ms == 900, "silence, then speech: %d measured, %llu ms", measured, (unsigned long long) last.response_ms);
+
+    /* 11. the same call with an office playing under everything the agent sends: the
+     *     background is not the agent talking, so the stop is not an overlap, and the wait
+     *     is the same */
+    es_turn_init(&t); measured = 0;
+    audio(0, 2000, 180, 0, 2000, 0);                    /* a greeting first, over the background */
+    audio(2000, 5200, 180, -1, -1, 0);
+    es_turn_caller_started(&t, MS(3000));
+    es_turn_caller_stopped(&t, MS(5000));
+    audio(5200, 8000, 180, 5900, 8000, 0);
+    CHECK(t.overlaps == 0, "a background is not the agent talking over the caller (%llu overlaps)", (unsigned long long) t.overlaps);
+    CHECK(measured == 1 && last.response_ms == 900, "background, then speech: %d measured, %llu ms", measured, (unsigned long long) last.response_ms);
+
+    /* 12. clicks and a voice in the background while the caller waits: too short to be an answer */
+    es_turn_init(&t); measured = 0;
+    audio(0, 5200, 180, -1, -1, 0);
+    es_turn_caller_started(&t, MS(3000));
+    es_turn_caller_stopped(&t, MS(5000));
+    audio(5200, 9000, 180, 7500, 9000, 1);              /* 60 ms bursts eight times the background, every 700 ms */
+    CHECK(measured == 1 && last.response_ms == 2500, "background noises are not the answer: %d measured, %llu ms",
+          measured, (unsigned long long) last.response_ms);
+
+    /* 13. the background is there from the first frame, before the agent has said anything:
+     *     found within a few seconds */
+    es_turn_init(&t); measured = 0;
+    audio(0, 6200, 250, -1, -1, 0);
+    es_turn_caller_started(&t, MS(4000));
+    es_turn_caller_stopped(&t, MS(6000));
+    audio(6200, 9000, 250, 7000, 9000, 0);
+    CHECK(measured == 1 && last.response_ms == 1000 && t.overlaps == 0, "background from the start: %d measured, %llu ms, %llu overlaps",
+          measured, (unsigned long long) last.response_ms, (unsigned long long) t.overlaps);
+
+    /* 14. the agent really is talking over the caller, background or not: still an overlap */
+    es_turn_init(&t); measured = 0;
+    audio(0, 3000, 180, -1, -1, 0);
+    es_turn_caller_started(&t, MS(4000));
+    audio(3000, 6500, 180, 3500, 6500, 0);
+    es_turn_caller_stopped(&t, MS(6000));
+    audio(6500, 8000, 180, 6500, 8000, 0);
+    CHECK(measured == 0 && t.overlaps == 1, "talk-over on a background: %d measured, %llu overlaps", measured, (unsigned long long) t.overlaps);
+
+    /* 15. a long answer does not turn into background: the caller's next stop inside it is an overlap */
+    es_turn_init(&t); measured = 0;
+    audio(0, 2000, 180, -1, -1, 0);
+    audio(2000, 42000, 180, 2000, 42000, 0);            /* 40 s of speech */
+    es_turn_caller_started(&t, MS(39000));
+    es_turn_caller_stopped(&t, MS(41000));
+    audio(42000, 43000, 180, 42000, 43000, 0);
+    CHECK(measured == 0 && t.overlaps == 1, "40 s of speech is still speech: %d measured, %llu overlaps", measured, (unsigned long long) t.overlaps);
+
+    /* 16. a "background" as loud as speech is treated as the agent, as before */
+    es_turn_init(&t); measured = 0;
+    audio(0, 20000, 3000, -1, -1, 0);
+    es_turn_caller_started(&t, MS(17000));
+    es_turn_caller_stopped(&t, MS(19500));
+    audio(20000, 21000, 3000, -1, -1, 0);
+    CHECK(measured == 0 && t.overlaps == 1, "a loud steady sound is the agent: %llu overlaps", (unsigned long long) t.overlaps);
+
+    /* 17. nothing to play, wideband frames, and bad arguments */
+    es_turn_init(&t); measured = 0;
+    es_turn_caller_stopped(&t, MS(1000));
+    CHECK(es_turn_agent_pcm(&t, MS(1500), NULL, 0, 8000, NULL) == 0 && es_turn_waiting_ms(&t, MS(1500)) == 500, "nothing to play: still waiting");
+    {
+        int16_t w[320];
+        int ms, done = 0;
+        for (ms = 2000; ms < 3000; ms += 20) {
+            fill(w, 320, 4000);
+            if (es_turn_agent_pcm(&t, MS(ms), w, 320, 16000, &last)) done++;
+        }
+        CHECK(done == 1 && last.response_ms == 1000, "16 kHz frames: %d measured, %llu ms", done, (unsigned long long) last.response_ms);
+        CHECK(es_turn_agent_pcm(NULL, 1, w, 320, 16000, NULL) == 0 && es_turn_agent_pcm(&t, MS(4000), w, 320, 0, NULL) == 0, "bad arguments");
     }
 
     printf(fails ? "turn: %d FAILED\n" : "turn: ok\n", fails);

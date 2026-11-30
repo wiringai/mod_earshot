@@ -121,8 +121,16 @@ How a wait is counted:
 - **From the caller's last sound**, not from the moment the detector reports the stop, which is
   `vad_silence_ms` later. (Releases before 0.4.3 counted from the report, so their figures were
   shorter by about that much.)
-- **To the first audible agent audio played** after the agent was quiet. Silence sent by the
+- **To the agent's first speech played** after the agent was quiet. Silence sent by the
   agent is not an answer, and neither is audio received but not yet played.
+- **A background sound is not speech.** Some agents mix an ambience (an office, a call centre)
+  under everything they send, so their audio never falls silent. The module tracks the level
+  the agent's audio rests at between utterances and counts as speech only audio about 15 dB
+  above it, once there has been 100 ms of it; the utterance then counts from its first loud
+  frame. A background that begins before the agent has spoken is found within a few seconds.
+  Two limits: a background resting above -40 dBFS is treated as the agent talking, and an
+  agent whose voice is less than about 15 dB above its own background is not heard as
+  speaking (its turns show as `waiting-ms`, not as waits).
 - **An agent already talking when the caller stops** gives no wait to measure; that is an
   overlap. A caller who goes on talking before the agent answers cancels the earlier stop.
 

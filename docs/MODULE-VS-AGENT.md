@@ -64,7 +64,7 @@ caller experiences:
 
 - **time-to-first-audio**: stream start → first agent audio frame arrives, including
   connect, handshake and any queuing in front of the agent;
-- **per-turn response time**: the caller's last sound → the agent's first audible audio played
+- **per-turn response time**: the caller's last sound → the agent's first speech played (a background sound the agent mixes in does not count)
   into the call (needs `vad=on`, which by itself only measures: no barge-in, nothing sent to the
   agent). Each turn raises `earshot::turn`; the longest, and where it was, are in the metrics.
   Details in [API.md](API.md#the-callers-wait);

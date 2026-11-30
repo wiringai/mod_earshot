@@ -70,6 +70,7 @@ if(EARSHOT_TESTS)
 
   # The caller's wait for the agent, from a timeline of who was audible when.
   add_executable(test_turn test/test_turn.c src/es_turn.c)
+  target_link_libraries(test_turn PRIVATE m)
   add_test(NAME turn COMMAND test_turn)
 
   add_executable(test_util test/test_util.c)
@@ -196,14 +197,14 @@ if(FS_FOUND)
   target_include_directories(mod_earshot PRIVATE ${FS_INCLUDE_DIRS} ${LWS_INCLUDE_DIRS})
   # FreeSWITCH built from source lives under its own prefix (/usr/local/freeswitch/lib)
   target_link_directories(mod_earshot PRIVATE ${FS_LIBRARY_DIRS} ${LWS_LIBRARY_DIRS})
-  target_link_libraries(mod_earshot PRIVATE ${FS_LIBRARIES} ${LWS_LIBRARIES})
+  target_link_libraries(mod_earshot PRIVATE ${FS_LIBRARIES} ${LWS_LIBRARIES} m)
   earshot_use_opus(mod_earshot)
   install(TARGETS mod_earshot LIBRARY DESTINATION "${FS_MOD_DIR}")
   message(STATUS "Earshot: building mod_earshot (FreeSWITCH found)")
 
   # --- .deb packaging (cpack --config build/CPackConfig.cmake -G DEB) ---------
   set(CPACK_PACKAGE_NAME "mod-earshot")
-  set(CPACK_PACKAGE_VERSION "0.4.3")
+  set(CPACK_PACKAGE_VERSION "0.4.4")
   set(CPACK_PACKAGE_CONTACT "Varun Pratap Singh")
   set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Earshot — FreeSWITCH <-> AI-agent audio bridge (mod_earshot)")
   set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/wiringai/mod_earshot")

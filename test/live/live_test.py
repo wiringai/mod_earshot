@@ -1614,11 +1614,19 @@ def bursts_wav(path, bursts, tail=8.0, lead=2.5, on=1.5, off=4.0):
     w.close()
 
 
-def answering_agent(delays, pad_silence=True, always_talk=False, l16=False):
+def answering_agent(delays, pad_silence=True, always_talk=False, l16=False, background=0):
     """An agent that hears each burst of the caller end and starts a one-second answer
     `delays[i]` seconds later (no answer once the list is used up). Between answers it sends
     silence, as many speech services do, unless pad_silence is off. With always_talk it
-    never stops talking. With l16 it speaks the mod_audio_stream dialect."""
+    never stops talking. With l16 it speaks the mod_audio_stream dialect. With background
+    (an RMS level) it mixes a noise under everything it sends, answers included, with a
+    60 ms burst eight times louder every 700 ms: an ambience track with things happening in it."""
+    rng = random.Random(7)
+
+    def ambience(i):
+        peak = background * 1.732 * (8 if i % 35 < 3 else 1)
+        return b"".join(int(rng.uniform(-peak, peak)).to_bytes(2, "little", signed=True) for _ in range(160))
+
     async def behave(conn):
         conn.turn_ends, conn.replies = [], []
         seen = k = speak_left = i = phase = 0
@@ -1645,6 +1653,8 @@ def answering_agent(delays, pad_silence=True, always_talk=False, l16=False):
                     speak_left = max(0, speak_left - 1)
                 else:
                     pcm = b"\0\0" * 160 if pad_silence else None
+                if background:
+                    pcm = audioop.add(pcm or b"\0\0" * 160, ambience(i), 2)
                 if pcm is not None:
                     if l16:
                         await conn.ws.send(json.dumps({"type": "streamAudio", "data": {
@@ -1754,6 +1764,27 @@ async def s_turns(rig):
         rig.check("and the final metrics event has the longest wait, which is what a controller reads",
                   len(fin) == 1 and got and fin[0].get("response-ms-max") == str(max(got)) and fin[0].get("turns") == "2",
                   str({k: v for k, v in (fin[0] if fin else {}).items() if k in ("turns", "response-ms-max")}))
+        await rig.hangup(a)
+
+    # 5. an agent with an ambience track under everything it sends: its audio never falls
+    #    silent, and the background is neither an answer nor the agent talking over the caller
+    bg_delays = [0.7, 1.8]
+    agent.on("/ambience", answering_agent(bg_delays, background=200))
+    a, b, _ = await rig.call(play="/tmp/rig-bursts2.wav")
+    m = esl.mark()
+    r = await esl.api(f"earshot {b} start {url('/ambience')} {vad}")
+    conn = await agent.wait_conn("/ambience")
+    if rig.check("a stream to an agent with a background sound starts", r.startswith("+OK") and conn is not None, r):
+        await asyncio.sleep(2.5 + 2 * 5.5 + 1.5)
+        turns = esl.find(m, "earshot::turn", **{"Unique-ID": b})
+        got = [int(e.get("response-ms", -1)) for e in turns]
+        j = json.loads(await esl.api(f"earshot {b} metrics"))
+        rig.note(f"with a background sound: agent answered {[int(d * 1000) for d in bg_delays]} ms after the caller stopped; "
+                 f"the module measured {got} ms")
+        rig.check("the background is not the agent talking over the caller: no overlaps",
+                  j.get("overlaps") == 0, str({k: j.get(k) for k in ("turns", "overlaps", "waiting_ms")}))
+        rig.check("both turns are measured, and the bursts in the background are not taken for the answer",
+                  len(got) == 2 and all(d * 1000 - 100 <= ms <= d * 1000 + 250 for d, ms in zip(bg_delays, got)), str(got))
     await rig.settle()
 
 
