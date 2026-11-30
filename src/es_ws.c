@@ -30,6 +30,12 @@
 /* Upper bound on a single reassembled inbound message (runaway/hostile guard). */
 #define ES_WS_MAX_MSG (4u * 1024u * 1024u)
 #define ES_POOL_MAX   16     /* hard cap on service contexts */
+/* Log contexts (lws_log_cx_t, info.log_cx) arrived in libwebsockets 4.3. */
+#if defined(LWS_LIBRARY_VERSION_NUMBER) && (LWS_LIBRARY_VERSION_NUMBER) >= 4003000
+#define ES_LWS_HAS_LOG_CX 1
+#else
+#define ES_LWS_HAS_LOG_CX 0
+#endif
 #define ES_HANDSHAKE_BUF (ES_URL_MAX + 8192)   /* URL + every header we add, with room to spare */
 #define ES_STABLE_MS  5000   /* a connection must stay up this long before backoff resets,
                               * so a flapping (accept-then-close) endpoint keeps backing off */
@@ -121,6 +127,9 @@ typedef struct es_pool_ctx {
     es_ws_t            *arm_list;/* streams awaiting a writable arm (via w->arm_next) */
     long                last_walk_ms;  /* service thread only: housekeeping rate limit */
     lws_sorted_usec_list_t tick;       /* service thread only: bounds the lws_service sleep */
+#if ES_LWS_HAS_LOG_CX
+    lws_log_cx_t           log_cx;     /* this context's own log context: see es_pool_init */
+#endif
 } es_pool_ctx_t;
 
 static struct {
@@ -795,6 +804,26 @@ static int es_pool_init(void)   /* lazy, once */
          * limit is set to the longest a stream can ask for; the per-stream
          * connect_timeout_ms, enforced in es_pool_service, is the one that decides. */
         info.timeout_secs = ES_WS_CONNECT_TIMEOUT_MAX_MS / 1000;
+#if ES_LWS_HAS_LOG_CX
+        /* libwebsockets 4.3 counts every context, vhost and connection on a log context,
+         * and a context that names none shares the library's one default. Distribution
+         * builds (LWS_MAX_SMP=1) change that count without a lock, and each context here
+         * has its own service thread, so with the default the count was raced: updates
+         * were lost, and once it had drifted low the library's own assertion on it aborted
+         * the process, when a connection closed or when the pool was shut down. Each
+         * context gets its own, touched only by its service thread (and by this thread
+         * before that one starts and after it is joined). It logs what the default would. */
+        {
+            static const int levels[] = { LLL_ERR, LLL_WARN, LLL_NOTICE, LLL_INFO, LLL_DEBUG,
+                LLL_PARSER, LLL_HEADER, LLL_EXT, LLL_CLIENT, LLL_LATENCY, LLL_USER, LLL_THREAD };
+            size_t l;
+            memset(&p->log_cx, 0, sizeof p->log_cx);
+            p->log_cx.u.emit = lwsl_emit_stderr;
+            for (l = 0; l < sizeof levels / sizeof levels[0]; l++)
+                if (lwsl_visible(levels[l])) p->log_cx.lll_flags |= (uint32_t) levels[l];
+            info.log_cx = &p->log_cx;
+        }
+#endif
         pthread_mutex_init(&p->mu, NULL);
         p->list = NULL;
         p->arm_list = NULL;
