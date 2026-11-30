@@ -96,7 +96,7 @@ finds the end of real speech on a noisy line is not what this measures.
 
 ## Memory safety
 
-- The unit suite (14 tests) passes when built with AddressSanitizer and UndefinedBehaviorSanitizer,
+- The unit suite (15 tests) passes when built with AddressSanitizer and UndefinedBehaviorSanitizer,
   on every push.
 - `test/live/run.sh --asan` builds the module itself with AddressSanitizer and runs the live
   scenarios through it. Result: no AddressSanitizer report over all 20 scenarios.

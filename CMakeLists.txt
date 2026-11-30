@@ -165,6 +165,14 @@ if(EARSHOT_TESTS)
     target_link_directories(test_ws_close PRIVATE ${LWS_TEST_LIBRARY_DIRS})
     target_link_libraries(test_ws_close PRIVATE ${LWS_TEST_LIBRARIES} Threads::Threads)
     add_test(NAME ws_close COMMAND test_ws_close)
+
+    # The pool started and shut down many times with streams in between: what a module
+    # reload does. libwebsockets 4.3 used to abort on its own reference count here.
+    add_executable(test_ws_pool test/test_ws_pool.c src/es_ws.c)
+    target_include_directories(test_ws_pool PRIVATE ${LWS_TEST_INCLUDE_DIRS})
+    target_link_directories(test_ws_pool PRIVATE ${LWS_TEST_LIBRARY_DIRS})
+    target_link_libraries(test_ws_pool PRIVATE ${LWS_TEST_LIBRARIES} Threads::Threads)
+    add_test(NAME ws_pool COMMAND test_ws_pool)
   endif()
 endif()
 
@@ -204,7 +212,7 @@ if(FS_FOUND)
 
   # --- .deb packaging (cpack --config build/CPackConfig.cmake -G DEB) ---------
   set(CPACK_PACKAGE_NAME "mod-earshot")
-  set(CPACK_PACKAGE_VERSION "0.4.4")
+  set(CPACK_PACKAGE_VERSION "0.4.5")
   set(CPACK_PACKAGE_CONTACT "Varun Pratap Singh")
   set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Earshot — FreeSWITCH <-> AI-agent audio bridge (mod_earshot)")
   set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/wiringai/mod_earshot")

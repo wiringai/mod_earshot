@@ -5,6 +5,19 @@ All notable changes to Earshot (`mod_earshot`). Format follows
 
 ## [Unreleased]
 
+## [0.4.5] — 2026-11-30
+
+### Fixed
+- **The module could abort FreeSWITCH on libwebsockets 4.3** (Debian 13, Ubuntu 24.04). The library counts every context and connection on a log context; a context that
+  names none shares one default, and distribution builds change that count without a lock.
+  The module runs one context per core, each on its own thread, so the count was raced and
+  drifted. Once it had drifted low, the library's own assertion on it (`lwsl_refcount_cx`)
+  aborted the process. It was seen when the module was unloaded on a box that had taken
+  calls; in a test it also happened with the module left loaded, after a few thousand
+  connections opened eight at a time. Each context now has its own log context. libwebsockets 4.0 to 4.2 have no such count and were not affected. A new unit
+  test, `ws_pool`, starts and shuts the pool down 40 times with streams in between: it
+  aborted every time before the change.
+
 ## [0.4.4] — 2026-11-29
 
 ### Fixed
