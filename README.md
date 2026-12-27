@@ -56,12 +56,19 @@ fs_cli -x "load mod_earshot"
 
 ## Why Earshot
 
-Every FreeSWITCH voice-AI write-up hits the same wall: the open-source edition of the incumbent
-module (`mod_audio_stream`) sends caller audio out but has no dependable **playback** (agent → caller),
-forcing `uuid_broadcast` hacks. Its newer releases add playback in a closed build that is free up to
-10 concurrent channels. Earshot is an MIT-licensed **`mod_audio_stream` alternative** with no channel
-limit, whose `WRITE_REPLACE` path is validated with real audio, full duplex, on one leg. That's the wedge — everything else builds on it. The full pitch is in
-**[WHY.md](WHY.md)**; the complete capability list is in **[FEATURES.md](FEATURES.md)**.
+Earshot plays the agent's audio into the call itself (**playback**, agent → caller): its
+`WRITE_REPLACE` path is validated with real audio, full duplex, on one leg, so the application does
+not have to play files over the event socket. It is MIT-licensed and has no channel limit. That's the
+wedge — everything else builds on it. The full pitch is in **[WHY.md](WHY.md)**; the complete
+capability list is in **[FEATURES.md](FEATURES.md)**.
+
+How this relates to [`mod_audio_stream`](https://github.com/amigniter/mod_audio_stream), going by that
+project's own README and release notes as of December 2026: its Community Edition (AGPL-3.0) writes
+audio returned by the WebSocket server to a file and raises `mod_audio_stream::play` for the
+application to play; its Commercial Edition (v1.1.0) plays returned audio in the media pipeline, and
+the demo binaries of that edition are limited to 10 concurrent channels. Check that project for its
+current state. Earshot accepts the same dialplan syntax; see
+[compatibility](FEATURES.md#12-mod_audio_stream-compatibility--).
 
 - **10 wire protocols, agent unmodified** — `native`, `twilio`, `openai` (Realtime),
   `deepgram` (Voice Agent), `vapi`, `elevenlabs`, `gemini` (Live), `pipecat`, `assemblyai` + `cartesia`
@@ -113,7 +120,7 @@ service, or — for the self-hosted Pipecat wire format — its official protobu
 
 ## Observability & AI latency — built for scale
 
-`mod_audio_stream` hands you an audio pipe. In production the first question is **"is the agent fast
+Streaming the audio is the first step. In production the first question is **"is the agent fast
 enough — on every call, right now?"** Earshot answers it with no agent instrumentation: every stream
 emits an `earshot::metrics` event (periodic, on-close, or on-demand JSON) carrying the numbers voice
 teams actually optimize:
@@ -186,8 +193,8 @@ ws-rtt-ms:       1                    # transport health, sampled via ping/pong
 
 Because every event carries the **two-key trace** (SIP `Call-ID` ↔ channel `UUID`), one call stitches
 together across your load balancer, FreeSWITCH, the agent, and your logs — you write no correlation
-plumbing. That's the step up from a raw audio pipe: where `mod_audio_stream` relays the agent's
-messages as one generic event, Earshot emits a **typed call lifecycle** an application can act on directly.
+plumbing. Rather than relaying the agent's messages as one generic event, Earshot emits a **typed
+call lifecycle** an application can act on directly.
 
 ---
 
