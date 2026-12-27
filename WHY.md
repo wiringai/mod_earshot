@@ -11,12 +11,12 @@ table in [README](README.md)).
 
 ---
 
-## The one that matters: playback actually works
+## The one that matters: the module plays the agent's audio
 
-Every FreeSWITCH voice-AI write-up hits the same wall — the incumbent streaming module's playback
-(application → caller) "simply didn't work reliably," forcing `uuid_broadcast` hacks and other
-workarounds. Earshot's `WRITE_REPLACE` path is validated with real audio, full duplex, on one leg.
-**This is the wedge**: if you've fought half-working agent audio on FreeSWITCH, Earshot is the fix.
+A voice agent has to be heard as well as hear. Earshot plays the agent's audio (application →
+caller) into the call itself: its `WRITE_REPLACE` path is validated with real audio, full duplex, on
+one leg, with barge-in handled in the media path. The application does not write files, play them
+over the event socket, or track what is still queued. **This is the wedge**; the rest builds on it.
 
 ## Distinguished features
 

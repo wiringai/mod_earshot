@@ -129,8 +129,8 @@ latency measured at the edge. If you need none of those, a plain bridge is simpl
 
 ## If you are comparing FreeSWITCH modules
 
-That is a different question, answered in [WHY.md](../WHY.md) and the README: Earshot against
-`mod_audio_stream`. For Pipecat users already on FreeSWITCH, the two ways to connect are compared
+That is a different question. What Earshot does is in [WHY.md](../WHY.md) and the README, which
+also says how it relates to `mod_audio_stream`. For Pipecat users already on FreeSWITCH, the two ways to connect are compared
 in [FEATURES.md](../FEATURES.md#12-mod_audio_stream-compatibility--).
 
 ## Sources
